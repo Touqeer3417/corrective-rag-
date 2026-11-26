@@ -4,6 +4,8 @@ Single-host production with Docker Compose (`docker-compose.prod.yml`). The same
 ECS / Nomad — the app is configured purely through environment variables and secret files.
 
 ```
+
+
 Internet ──443/80──▶ proxy (Nginx: SPA + /api)  ──▶ backend (API)  ┐
                          │ app network                              ├─▶ postgres ┐
                          └──────────────────────▶ worker (RQ)  ─────┤   redis    ├ internal network
