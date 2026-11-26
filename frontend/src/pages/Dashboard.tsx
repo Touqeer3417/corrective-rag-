@@ -1,194 +1,225 @@
-import { useEffect, useState } from 'react';
-import { FileText, CheckCircle, Clock, AlertCircle, TrendingUp, Activity } from 'lucide-react';
-import { useDocumentStore } from '../stores/documentStore';
+import { ReactNode, useCallback, useEffect, useState } from 'react';
+import { Activity, AlertCircle, AlertTriangle, CheckCircle, Clock, FileText, TrendingUp } from 'lucide-react';
+import ErrorBanner from '../components/ErrorBanner';
+import StatusBadge from '../components/StatusBadge';
+import { DOCUMENT_POLL_MS } from '../config';
+import { usePolling } from '../hooks/usePolling';
+import { useReducedMotion } from '../hooks/useReducedMotion';
+import { errorMessage } from '../services/apiError';
+import { getDocumentStats, getSystemStatus } from '../services/documents';
+import { hasInProgressDocuments, useDocumentStore } from '../stores/documentStore';
+import { DocumentStats, SystemStatus } from '../types/document';
+import { formatDate } from '../utils/format';
+
+type Tone = 'cyan' | 'emerald' | 'amber' | 'rose';
 
 export default function Dashboard() {
-  const { documents, fetchDocuments } = useDocumentStore();
-  useEffect(() => { fetchDocuments(); }, []);
+  const documents = useDocumentStore((s) => s.documents);
+  const fetchDocuments = useDocumentStore((s) => s.fetchDocuments);
+  const documentsError = useDocumentStore((s) => s.error);
+  const [stats, setStats] = useState<DocumentStats | null>(null);
+  const [statsError, setStatsError] = useState<string | null>(null);
+  const [system, setSystem] = useState<SystemStatus | null | 'unavailable'>(null);
 
-  const total = documents.length;
-  const indexed = documents.filter((d) => d.status === 'indexed').length;
-  const pending = documents.filter((d) => d.status === 'pending' || d.status === 'processing').length;
-  const errors = documents.filter((d) => d.status === 'error').length;
+  const loadStats = useCallback(async () => {
+    try {
+      setStats(await getDocumentStats());
+      setStatsError(null);
+    } catch (error) {
+      setStatsError(errorMessage(error));
+    }
+  }, []);
+
+  const loadSystem = useCallback(async () => {
+    try {
+      setSystem(await getSystemStatus());
+    } catch {
+      setSystem('unavailable');
+    }
+  }, []);
+
+  const refresh = useCallback(() => {
+    void fetchDocuments({ silent: true });
+    void loadStats();
+    void loadSystem();
+  }, [fetchDocuments, loadStats, loadSystem]);
+
+  useEffect(() => {
+    void fetchDocuments();
+    void loadStats();
+    void loadSystem();
+  }, [fetchDocuments, loadStats, loadSystem]);
+
+  const inProgress = (stats ? (stats.by_status.pending ?? 0) + (stats.by_status.processing ?? 0) > 0 : false) || hasInProgressDocuments(documents);
+  usePolling(refresh, DOCUMENT_POLL_MS, inProgress);
+  usePolling(() => void loadSystem(), 30_000, true);
+
+  const total = stats?.total ?? 0;
+  const indexed = stats?.by_status.indexed ?? 0;
+  const pending = stats?.by_status.pending ?? 0;
+  const processing = stats?.by_status.processing ?? 0;
+  const errors = stats?.by_status.error ?? 0;
+  const workerMissing = typeof system === 'object' && system !== null && pending + processing > 0 && system.queue.workers === 0;
 
   return (
-    <div className="space-y-8 px-4 py-6 max-w-7xl mx-auto">
-      {/* Header */}
-      <div className="flex items-center justify-between">
+    <div className="mx-auto max-w-7xl space-y-8 px-4 py-6">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-3xl font-bold bg-gradient-to-r from-cyan-400 via-violet-400 to-emerald-400 bg-clip-text text-transparent">
-            Dashboard
-          </h2>
-          <p className="text-slate-400 text-sm mt-1">Overview of your knowledge base</p>
+          <h1 className="bg-gradient-to-r from-cyan-400 via-violet-400 to-emerald-400 bg-clip-text text-3xl font-bold text-transparent">Dashboard</h1>
+          <p className="mt-1 text-sm text-slate-400">Overview of your knowledge base</p>
         </div>
-        <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-xs font-medium">
-          <Activity size={14} className="animate-pulse" />
-          System Active
-        </div>
+        <SystemBadge system={system} />
       </div>
 
-      {/* Stats Grid */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-5">
-        <StatCard
-          icon={<FileText size={22} />}
-          label="Total Documents"
-          value={total}
-          color="cyan"
-          trend="+12%"
-        />
+      {statsError && <ErrorBanner message={`Could not load statistics. ${statsError}`} onRetry={refresh} />}
+      {documentsError && !statsError && <ErrorBanner message={`Could not refresh the document list. ${documentsError}`} onRetry={refresh} />}
+      {workerMissing && (
+        <div role="alert" className="flex items-center gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+          <AlertTriangle size={18} className="shrink-0 text-amber-400" aria-hidden="true" />
+          No indexing worker is running, so queued documents will not be processed until one starts.
+        </div>
+      )}
+
+      <section aria-label="Knowledge base statistics" className="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-4">
+        <StatCard icon={<FileText size={22} />} label="Total Documents" value={total} tone="cyan" caption={stats ? `${stats.total_chunks} chunks indexed` : '—'} />
         <StatCard
           icon={<CheckCircle size={22} />}
           label="Indexed"
           value={indexed}
-          color="emerald"
-          trend="98%"
+          tone="emerald"
+          caption={total > 0 ? `${Math.round((indexed / total) * 100)}% of documents` : '—'}
         />
         <StatCard
           icon={<Clock size={22} />}
           label="Pending"
-          value={pending}
-          color="amber"
-          trend="Processing"
+          value={pending + processing}
+          tone="amber"
+          caption={pending + processing > 0 ? `${processing} processing · ${pending} queued` : 'Nothing waiting'}
         />
-        <StatCard
-          icon={<AlertCircle size={22} />}
-          label="Errors"
-          value={errors}
-          color="rose"
-          trend={errors === 0 ? 'All Good' : 'Needs Attention'}
-        />
-      </div>
+        <StatCard icon={<AlertCircle size={22} />} label="Errors" value={errors} tone="rose" caption={errors === 0 ? 'All good' : 'Needs attention'} />
+      </section>
 
-      {/* Recent Uploads */}
-      <div className="rounded-2xl border border-slate-700/50 bg-slate-900/40 backdrop-blur-xl overflow-hidden shadow-[0_0_40px_rgba(0,0,0,0.2)]">
-        <div className="px-6 py-5 border-b border-slate-700/40 flex items-center justify-between">
+      <section aria-labelledby="recent-heading" className="overflow-hidden rounded-2xl border border-slate-700/50 bg-slate-900/40 shadow-[0_0_40px_rgba(0,0,0,0.2)] backdrop-blur-xl">
+        <div className="flex items-center justify-between border-b border-slate-700/40 px-6 py-5">
           <div className="flex items-center gap-3">
-            <div className="p-2 rounded-lg bg-violet-500/10 border border-violet-500/20">
-              <TrendingUp size={18} className="text-violet-400" />
+            <div className="rounded-lg border border-violet-500/20 bg-violet-500/10 p-2">
+              <TrendingUp size={18} className="text-violet-400" aria-hidden="true" />
             </div>
-            <h3 className="text-lg font-semibold text-slate-100">Recent Uploads</h3>
+            <h2 id="recent-heading" className="text-lg font-semibold text-slate-100">
+              Recent Uploads
+            </h2>
           </div>
-          <span className="text-xs text-slate-500 bg-slate-800/50 px-2.5 py-1 rounded-full border border-slate-700/40">
-            Last 5 documents
-          </span>
+          <span className="rounded-full border border-slate-700/40 bg-slate-800/50 px-2.5 py-1 text-xs text-slate-400">Last 5 documents</span>
         </div>
 
         {documents.length === 0 ? (
           <div className="px-6 py-16 text-center">
-            <div className="relative inline-block mb-4">
-              <div className="absolute inset-0 bg-slate-500/10 blur-xl rounded-full" />
-              <FileText size={40} className="relative text-slate-600" />
+            <div className="relative mb-4 inline-block">
+              <div aria-hidden="true" className="absolute inset-0 rounded-full bg-slate-500/10 blur-xl" />
+              <FileText size={40} className="relative text-slate-500" aria-hidden="true" />
             </div>
-            <p className="text-slate-500">No documents uploaded yet</p>
-            <p className="text-slate-600 text-sm mt-1">Upload documents to build your knowledge base</p>
+            <p className="text-slate-300">No documents uploaded yet</p>
+            <p className="mt-1 text-sm text-slate-400">Upload documents to build your knowledge base</p>
           </div>
         ) : (
-          <div className="divide-y divide-slate-700/30">
-            {documents.slice(0, 5).map((doc, index) => (
-              <div
-                key={doc.document_id}
-                className="px-6 py-4 flex justify-between items-center hover:bg-slate-800/30 transition-colors duration-300 group"
-                style={{ animationDelay: `${index * 50}ms` }}
-              >
-                <div className="flex items-center gap-4">
-                  <div className="p-2.5 rounded-xl bg-slate-800/50 border border-slate-700/40 group-hover:border-cyan-500/30 group-hover:bg-cyan-500/5 transition-all duration-300">
-                    <FileText size={18} className="text-slate-400 group-hover:text-cyan-400 transition-colors" />
+          <ul className="divide-y divide-slate-700/30">
+            {documents.slice(0, 5).map((doc) => (
+              <li key={doc.document_id} className="group flex items-center justify-between px-6 py-4 transition-colors duration-300 hover:bg-slate-800/30">
+                <div className="flex min-w-0 items-center gap-4">
+                  <div className="rounded-xl border border-slate-700/40 bg-slate-800/50 p-2.5 transition-all duration-300 group-hover:border-cyan-500/30 group-hover:bg-cyan-500/5">
+                    <FileText size={18} className="text-slate-400 transition-colors group-hover:text-cyan-400" aria-hidden="true" />
                   </div>
-                  <div>
-                    <p className="font-medium text-slate-200 group-hover:text-cyan-300 transition-colors">{doc.original_name}</p>
-                    <p className="text-sm text-slate-500 mt-0.5">
-                      {doc.file_type.toUpperCase()} · {doc.chunk_count} chunks · {formatDate(doc.created_at)}
+                  <div className="min-w-0">
+                    <p className="truncate font-medium text-slate-200 transition-colors group-hover:text-cyan-300">{doc.original_name}</p>
+                    <p className="mt-0.5 text-sm text-slate-400">
+                      {(doc.file_type ?? '').toUpperCase()} · {doc.chunk_count ?? 0} chunks · {formatDate(doc.created_at)}
                     </p>
                   </div>
                 </div>
                 <StatusBadge status={doc.status} />
-              </div>
+              </li>
             ))}
-          </div>
+          </ul>
         )}
-      </div>
+      </section>
     </div>
   );
 }
 
-function StatCard({ icon, label, value, color, trend }: {
-  icon: React.ReactNode;
-  label: string;
-  value: number;
-  color: 'cyan' | 'emerald' | 'amber' | 'rose';
-  trend: string;
-}) {
-  const [displayValue, setDisplayValue] = useState(0);
-
-  useEffect(() => {
-    const duration = 800;
-    const steps = 30;
-    const increment = value / steps;
-    let current = 0;
-    const timer = setInterval(() => {
-      current += increment;
-      if (current >= value) {
-        setDisplayValue(value);
-        clearInterval(timer);
-      } else {
-        setDisplayValue(Math.floor(current));
-      }
-    }, duration / steps);
-    return () => clearInterval(timer);
-  }, [value]);
-
-  const colorMap = {
-    cyan: { bg: 'bg-cyan-500/10', border: 'border-cyan-500/20', text: 'text-cyan-400', glow: 'shadow-[0_0_20px_rgba(6,182,212,0.1)]', gradient: 'from-cyan-500/20 to-transparent' },
-    emerald: { bg: 'bg-emerald-500/10', border: 'border-emerald-500/20', text: 'text-emerald-400', glow: 'shadow-[0_0_20px_rgba(16,185,129,0.1)]', gradient: 'from-emerald-500/20 to-transparent' },
-    amber: { bg: 'bg-amber-500/10', border: 'border-amber-500/20', text: 'text-amber-400', glow: 'shadow-[0_0_20px_rgba(245,158,11,0.1)]', gradient: 'from-amber-500/20 to-transparent' },
-    rose: { bg: 'bg-rose-500/10', border: 'border-rose-500/20', text: 'text-rose-400', glow: 'shadow-[0_0_20px_rgba(244,63,94,0.1)]', gradient: 'from-rose-500/20 to-transparent' },
-  };
-
-  const c = colorMap[color];
-
+function SystemBadge({ system }: { system: SystemStatus | null | 'unavailable' }) {
+  if (system === null) {
+    return <span className="rounded-full border border-slate-700 px-3 py-1.5 text-xs text-slate-400">Checking system…</span>;
+  }
+  if (system === 'unavailable') {
+    return (
+      <span role="status" className="flex items-center gap-2 rounded-full border border-rose-500/30 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300">
+        <AlertCircle size={14} aria-hidden="true" /> Status unavailable
+      </span>
+    );
+  }
+  if (system.ready) {
+    return (
+      <span role="status" className="flex items-center gap-2 rounded-full border border-emerald-500/20 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-400">
+        <Activity size={14} aria-hidden="true" /> System operational
+      </span>
+    );
+  }
+  const failing = Object.entries(system.checks)
+    .filter(([, value]) => value !== 'ok')
+    .map(([name]) => name.replace('_', ' '));
   return (
-    <div className={`relative rounded-2xl border ${c.border} bg-slate-900/40 backdrop-blur-xl p-5 ${c.glow} hover:scale-[1.02] transition-all duration-300 group overflow-hidden`}>
-      <div className={`absolute top-0 right-0 w-32 h-32 bg-gradient-to-br ${c.gradient} rounded-full blur-2xl opacity-50 group-hover:opacity-70 transition-opacity`} />
-      <div className="relative flex items-start justify-between">
-        <div className={`p-3 rounded-xl ${c.bg} ${c.border} border`}>
-          <div className={c.text}>{icon}</div>
-        </div>
-        <span className={`text-xs font-medium px-2 py-1 rounded-full ${c.bg} ${c.text} border ${c.border}`}>
-          {trend}
-        </span>
-      </div>
-      <div className="relative mt-4">
-        <p className="text-3xl font-bold text-slate-100">{displayValue}</p>
-        <p className="text-sm text-slate-400 mt-1">{label}</p>
-      </div>
-    </div>
-  );
-}
-
-function StatusBadge({ status }: { status: string }) {
-  const styles: Record<string, { bg: string; border: string; text: string; dot: string }> = {
-    indexed: { bg: 'bg-emerald-500/10', border: 'border-emerald-500/20', text: 'text-emerald-400', dot: 'bg-emerald-400' },
-    pending: { bg: 'bg-slate-500/10', border: 'border-slate-500/20', text: 'text-slate-400', dot: 'bg-slate-400' },
-    processing: { bg: 'bg-amber-500/10', border: 'border-amber-500/20', text: 'text-amber-400', dot: 'bg-amber-400' },
-    error: { bg: 'bg-rose-500/10', border: 'border-rose-500/20', text: 'text-rose-400', dot: 'bg-rose-400' },
-  };
-  const s = styles[status] || styles.pending;
-
-  return (
-    <span className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-medium border ${s.bg} ${s.border} ${s.text}`}>
-      <span className={`w-1.5 h-1.5 rounded-full ${s.dot} ${status === 'processing' ? 'animate-pulse' : ''}`} />
-      {status}
+    <span role="status" className="flex items-center gap-2 rounded-full border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300">
+      <AlertTriangle size={14} aria-hidden="true" /> Degraded{failing.length ? `: ${failing.join(', ')}` : ''}
     </span>
   );
 }
 
-function formatDate(dateString?: string) {
-  if (!dateString) return 'Recently';
-  const date = new Date(dateString);
-  const now = new Date();
-  const diff = now.getTime() - date.getTime();
-  const hours = Math.floor(diff / (1000 * 60 * 60));
-  if (hours < 1) return 'Just now';
-  if (hours < 24) return `${hours}h ago`;
-  return `${Math.floor(hours / 24)}d ago`;
+const TONES: Record<Tone, { bg: string; border: string; text: string; glow: string; gradient: string }> = {
+  cyan: { bg: 'bg-cyan-500/10', border: 'border-cyan-500/20', text: 'text-cyan-400', glow: 'shadow-[0_0_20px_rgba(6,182,212,0.1)]', gradient: 'from-cyan-500/20 to-transparent' },
+  emerald: { bg: 'bg-emerald-500/10', border: 'border-emerald-500/20', text: 'text-emerald-400', glow: 'shadow-[0_0_20px_rgba(16,185,129,0.1)]', gradient: 'from-emerald-500/20 to-transparent' },
+  amber: { bg: 'bg-amber-500/10', border: 'border-amber-500/20', text: 'text-amber-400', glow: 'shadow-[0_0_20px_rgba(245,158,11,0.1)]', gradient: 'from-amber-500/20 to-transparent' },
+  rose: { bg: 'bg-rose-500/10', border: 'border-rose-500/20', text: 'text-rose-400', glow: 'shadow-[0_0_20px_rgba(244,63,94,0.1)]', gradient: 'from-rose-500/20 to-transparent' },
+};
+
+function StatCard({ icon, label, value, tone, caption }: { icon: ReactNode; label: string; value: number; tone: Tone; caption: string }) {
+  const reducedMotion = useReducedMotion();
+  const [displayValue, setDisplayValue] = useState(value);
+
+  useEffect(() => {
+    if (reducedMotion || value === displayValue) {
+      setDisplayValue(value);
+      return undefined;
+    }
+    const start = displayValue;
+    const steps = 20;
+    let step = 0;
+    const timer = setInterval(() => {
+      step += 1;
+      setDisplayValue(step >= steps ? value : Math.round(start + ((value - start) * step) / steps));
+      if (step >= steps) clearInterval(timer);
+    }, 30);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value, reducedMotion]);
+
+  const c = TONES[tone];
+  return (
+    <div className={`group relative overflow-hidden rounded-2xl border bg-slate-900/40 p-5 backdrop-blur-xl transition-all duration-300 hover:scale-[1.02] ${c.border} ${c.glow}`}>
+      <div aria-hidden="true" className={`absolute right-0 top-0 h-32 w-32 rounded-full bg-gradient-to-br opacity-50 blur-2xl transition-opacity group-hover:opacity-70 ${c.gradient}`} />
+      <div className="relative flex items-start justify-between">
+        <div className={`rounded-xl border p-3 ${c.bg} ${c.border}`}>
+          <div className={c.text} aria-hidden="true">
+            {icon}
+          </div>
+        </div>
+        <span className={`rounded-full border px-2 py-1 text-xs font-medium ${c.bg} ${c.text} ${c.border}`}>{caption}</span>
+      </div>
+      <div className="relative mt-4">
+        <p className="text-3xl font-bold text-slate-100" aria-label={`${label}: ${value}`}>
+          {displayValue}
+        </p>
+        <p className="mt-1 text-sm text-slate-400">{label}</p>
+      </div>
+    </div>
+  );
 }

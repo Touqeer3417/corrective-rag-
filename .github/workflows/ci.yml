@@ -1,0 +1,180 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.11"
+  NODE_VERSION: "22"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  hygiene:
+    name: Repository hygiene (no caches, no secrets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: python scripts/check_repo_hygiene.py
+
+  # ---------------------------------------------------------------------------
+  backend:
+    name: Backend tests (pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements/dev.lock
+      - name: Install from the hash-pinned lockfile (lean, no torch)
+        run: pip install --require-hashes -r requirements/dev.lock
+      - name: Lint (syntax errors and undefined names only)
+        run: ruff check --select E9,F63,F7,F82 app tests evals
+      - name: Test suite
+        run: pytest --cov=app --cov-report=term-missing:skip-covered --cov-report=xml
+      - name: Dependency consistency
+        run: pip check
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend-coverage
+          path: backend/coverage.xml
+
+  # ---------------------------------------------------------------------------
+  rag-eval:
+    name: RAG quality regression gate (offline, deterministic)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements/dev.lock
+      - run: pip install --require-hashes -r requirements/dev.lock
+      - name: Run the evaluation (hashing embedder + extractive LLM; no network, no API keys)
+        run: python -m evals.run
+      - name: Fail if retrieval / citation / abstention quality dropped below the baseline
+        run: python -m evals.check_regression
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rag-eval-results
+          path: backend/evals/results/latest.json
+
+  # ---------------------------------------------------------------------------
+  frontend:
+    name: Frontend (type check, tests, production build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - name: Type check
+        run: npm run typecheck
+      - name: Unit / component tests
+        run: npm test
+      - name: Production build
+        run: npm run build
+      - name: Bundle sanity (no source maps, no key-shaped strings)
+        run: |
+          test -z "$(find dist -name '*.map')"
+          ! grep -rEq "sk-[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{20,}" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: frontend/dist
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  deploy-config:
+    name: Deployment configuration validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: backend/requirements/dev.lock
+      - run: pip install --require-hashes -r backend/requirements/dev.lock
+      - run: pip install crossplane   # separate call: --require-hashes would reject an unhashed package
+      - name: Static checks (compose hardening, production env validity, lockfiles, Nginx)
+        run: python scripts/validate_deploy_config.py
+      - name: docker compose config (dev)
+        run: |
+          cp .env.example .env
+          sed -i 's/^SECRET_KEY=$/SECRET_KEY=ci-only-secret-key-0123456789abcdef0123456789/; s/^BOOTSTRAP_ADMIN_PASSWORD=$/BOOTSTRAP_ADMIN_PASSWORD=ci-only-admin-password/; s/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=ci-only/; s/^MINIO_ROOT_PASSWORD=$/MINIO_ROOT_PASSWORD=ci-only-minio-password/' .env
+          docker compose -f docker-compose.yml config --quiet
+      - name: docker compose config (production)
+        run: |
+          cp .env.production.example .env.production
+          mkdir -p secrets
+          for s in secret_key database_url redis_url redis_password postgres_password openai_api_key groq_api_key qdrant_api_key s3_access_key_id s3_secret_access_key bootstrap_admin_password metrics_token; do echo "ci-placeholder" > "secrets/$s"; done
+          docker compose -f docker-compose.prod.yml --env-file .env.production config --quiet
+      - name: Nginx syntax (real nginx, both modes)
+        run: |
+          for mode in http https; do
+            docker build -q -t crag-frontend-$mode --build-arg NGINX_CONF=$mode frontend
+          done
+          docker run --rm crag-frontend-http nginx -t
+          mkdir -p /tmp/certs && openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=localhost" -keyout /tmp/certs/privkey.pem -out /tmp/certs/fullchain.pem
+          docker run --rm -v /tmp/certs:/etc/nginx/certs:ro -e SERVER_NAME=localhost -e TLS_CERT=/etc/nginx/certs/fullchain.pem -e TLS_KEY=/etc/nginx/certs/privkey.pem crag-frontend-https nginx -t
+
+  # ---------------------------------------------------------------------------
+  images:
+    name: Docker images build (lean backend, frontend)
+    runs-on: ubuntu-latest
+    needs: [backend, frontend, deploy-config]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Backend (lean)
+        uses: docker/build-push-action@v6
+        with:
+          context: backend
+          push: false
+          load: true
+          tags: crag-backend:ci
+          cache-from: type=gha,scope=backend
+          cache-to: type=gha,mode=max,scope=backend
+      - name: Backend image starts and fails fast on a bad production config
+        run: |
+          set +e
+          out=$(docker run --rm -e APP_ENV=production -e SECRET_KEY=change-me crag-backend:ci python -c "from app.config import get_settings; get_settings()" 2>&1)
+          code=$?
+          echo "$out" | head -20
+          test $code -ne 0 && echo "$out" | grep -q "SECRET_KEY"
+      - name: Frontend
+        uses: docker/build-push-action@v6
+        with:
+          context: frontend
+          push: false
+          tags: crag-frontend:ci
+          cache-from: type=gha,scope=frontend
+          cache-to: type=gha,mode=max,scope=frontend

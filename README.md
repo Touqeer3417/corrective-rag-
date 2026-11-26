@@ -1,469 +1,231 @@
 <div align="center">
 
-<img src="https://capsule-render.vercel.app/api?type=waving&color=0:0d1117,50:161b22,100:0d1117&height=200&section=header&text=Corrective%20RAG&fontSize=60&fontColor=58a6ff&animation=fadeIn&fontAlignY=35&desc=Production-Ready%20AI%20Document%20Intelligence%20Platform&descAlignY=55&descSize=18"/>
+# Corrective RAG — Company Document Search
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white"/>
-  <img src="https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white"/>
-  <img src="https://img.shields.io/badge/React-18-61DAFB?style=for-the-badge&logo=react&logoColor=black"/>
-  <img src="https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white"/>
-  <img src="https://img.shields.io/badge/LangGraph-1C3C3C?style=for-the-badge&logo=langchain&logoColor=white"/>
-  <img src="https://img.shields.io/badge/Qdrant-FF6B6B?style=for-the-badge&logo=qdrant&logoColor=white"/>
-  <img src="https://img.shields.io/badge/Redis-DC382D?style=for-the-badge&logo=redis&logoColor=white"/>
-  <img src="https://img.shields.io/badge/Docker-2496ED?style=for-the-badge&logo=docker&logoColor=white"/>
+**Self-correcting retrieval-augmented generation over your own documents, with authentication, durable indexing and a measurable quality gate.**
+
+<p>
+  <img src="https://img.shields.io/badge/Python-3.11-3776AB?style=flat-square&logo=python&logoColor=white"/>
+  <img src="https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white"/>
+  <img src="https://img.shields.io/badge/React_18-61DAFB?style=flat-square&logo=react&logoColor=black"/>
+  <img src="https://img.shields.io/badge/LangGraph-1C3C3C?style=flat-square"/>
+  <img src="https://img.shields.io/badge/Qdrant-FF6B6B?style=flat-square"/>
+  <img src="https://img.shields.io/badge/PostgreSQL-4169E1?style=flat-square&logo=postgresql&logoColor=white"/>
+  <img src="https://img.shields.io/badge/Redis%20%2B%20RQ-DC382D?style=flat-square&logo=redis&logoColor=white"/>
 </p>
-
-<p align="center">
-  <b>🧠 Self-Correcting RAG Pipeline · ⚡ Sub-Second Streaming · 🔒 Enterprise-Grade Architecture</b>
-</p>
-
-[🚀 Live Demo](#) · [📖 Documentation](#architecture) · [🐳 Docker Setup](#quick-start) · [⚙️ Configuration](#configuration)
 
 </div>
 
 ---
 
-## ✨ What is Corrective RAG?
+## What it does
 
-**Corrective RAG (CRAG)** is an advanced Retrieval-Augmented Generation system that doesn't just retrieve documents — it **intelligently evaluates, corrects, and optimizes** its own retrieval process in real-time.
+Users upload PDF / DOCX / TXT / Markdown files and ask questions in a chat. A **Corrective RAG** pipeline
+(LangGraph) retrieves candidate passages with hybrid search (dense vectors in Qdrant + BM25, fused with
+Reciprocal Rank Fusion), **grades** their relevance, **rewrites the query** and retries when retrieval is poor,
+optionally **reranks** with a cross-encoder, and streams a grounded answer with **source citations**
+(document + page). When the documents do not contain the answer it says so instead of guessing.
 
-Unlike traditional RAG systems that blindly pass retrieved chunks to an LLM, CRAG:
-- 📊 **Grades** every retrieved document for relevance
-- 🔄 **Transforms** the query when retrieval quality is poor  
-- 🎯 **Reranks** results using cross-encoders for maximum accuracy
-- ⚡ **Caches** everything — embeddings, retrievals, grades, and answers
-- 🌊 **Streams** responses token-by-token for a native chat experience
+## Architecture
 
-> *"Traditional RAG retrieves. Corrective RAG thinks."*
+```mermaid
+flowchart LR
+    U[Browser<br/>React SPA] -->|HTTPS| N[Nginx<br/>static build + /api proxy]
+    N --> A[FastAPI API<br/>auth · rate limits · RAG]
+    A --> PG[(PostgreSQL<br/>documents · jobs · users)]
+    A --> R[(Redis<br/>queue · rate limits · cache · locks)]
+    A --> Q[(Qdrant<br/>vectors)]
+    A --> S3[(S3-compatible storage<br/>uploads · BM25 index)]
+    A -->|enqueue| R
+    R --> W[Indexing workers<br/>python -m app.jobs.worker]
+    W --> PG
+    W --> Q
+    W --> S3
+    A -->|LLM / embeddings| L[OpenAI · Groq · local]
+```
 
----
-
-## 🏗️ Architecture
+Upload → **validate synchronously** (type, size, content) → store in object storage → record document + job
+in PostgreSQL → enqueue in Redis → **worker** parses, chunks, embeds and indexes → status is polled by the UI.
+Job state lives in the database, so jobs survive restarts and a recovery sweep re-queues anything that got stuck.
 
 ```mermaid
 flowchart TD
-    A[👤 User Query] --> B{🔍 Hybrid Retriever}
-    B -->|Dense Vector Search| C[Qdrant Vector DB]
-    B -->|Sparse Keyword Search| D[BM25 Index]
-    C --> E[🔄 Reciprocal Rank Fusion]
-    D --> E
-    E --> F{📊 3-Tier Grading System}
-
-    F -->|Tier 1: Embedding Pre-Filter| G[Cosine Similarity Check<br/>~0ms · Free]
-    F -->|Tier 2: Fast Path| H[High Confidence Skip<br/>~0ms · Free]
-    F -->|Tier 3: LLM Batch Grade| I[Batched LLM Evaluation<br/>1 call · ~2s]
-
-    G --> J{Relevance Score?}
-    H --> J
-    I --> J
-
-    J -->|Score ≥ 0.65| K[🎯 Cross-Encoder Reranker]
-    J -->|Score < 0.40 & Retries < Max| L[🔄 Query Transformer]
-    J -->|Max Retries Reached| M[⚠️ Insufficient Evidence]
-
-    L -->|Corrected Query| B
-    K --> N[📝 Context Builder]
-    N --> O[🤖 LLM Generation]
-    M --> P[💬 Graceful Fallback]
-    O --> Q[🌊 Streaming Response]
-    P --> Q
-
-    style A fill:#58a6ff,color:#0d1117
-    style Q fill:#238636,color:#fff
-    style L fill:#f0883e,color:#0d1117
-    style M fill:#da3633,color:#fff
+    Q1[Question] --> H[Hybrid retrieval<br/>dense + BM25 + RRF]
+    H --> G{Grade chunks<br/>embedding pre-filter · fast path · 1 batched LLM call}
+    G -->|relevant| RR[Rerank]
+    G -->|poor| T[Rewrite query] --> H
+    G -->|nothing usable| X[Insufficient evidence]
+    RR --> P[Prompt builder<br/>retrieved text = untrusted data block]
+    P --> LLM[LLM] --> C[Answer + citations]
 ```
 
----
+## Quick start
 
-## 🚀 Key Features
+### A. Docker Compose (full stack: PostgreSQL, Redis, Qdrant, MinIO, API, worker, web)
 
-### 🔬 Intelligent Retrieval Engine
-| Feature | Description | Impact |
-|---------|-------------|--------|
-| **Hybrid Search** | Dense (Qdrant) + Sparse (BM25) with RRF fusion | +40% recall vs single-method |
-| **3-Tier Grading** | Embedding filter → Fast path → Batch LLM grade | 70% fewer LLM calls |
-| **Query Correction** | Heuristic + LLM-based query transformation | Handles ambiguous questions |
-| **Cross-Encoder Rerank** | BGE reranker with fast-path optimization | +25% precision at top-5 |
-| **Parallel Search** | Dense & sparse run simultaneously | ~800ms latency reduction |
-
-### ⚡ Performance & Scale
-| Feature | Description | Impact |
-|---------|-------------|--------|
-| **4-Layer Caching** | Redis: embeddings → retrievals → grades → answers | 90% cache hit rate on repeats |
-| **Model Warmup** | Pre-loads all ML models at startup | First request < 10s |
-| **Streaming SSE** | Real-time token streaming with status updates | Native chat UX |
-| **Batch Processing** | Multi-file upload with progress tracking | Bulk ingestion support |
-| **Graceful Degradation** | Every node has error handling + fallback | 99.9% uptime resilience |
-
-### 🎨 Modern Frontend
-| Feature | Tech | Description |
-|---------|------|-------------|
-| **Glassmorphism UI** | Tailwind CSS | Frosted glass cards with animated gradients |
-| **Animated Dashboard** | Framer Motion | Count-up stats, hover glows, smooth transitions |
-| **Drag & Drop Upload** | Native API | PDF, DOCX, TXT, MD with visual feedback |
-| **Real-time Chat** | SSE + Zustand | Streaming tokens with typing indicators |
-| **Splash Screen** | CSS Animations | Branded intro animation on first visit |
-
----
-
-## 🛠️ Tech Stack
-
-### Backend
-```
-┌─────────────────────────────────────────────────────────────┐
-│  FastAPI          →  High-performance async API framework   │
-│  LangGraph        →  State-machine RAG workflow engine      │
-│  Qdrant           →  Vector database for semantic search    │
-│  Redis            →  In-memory caching layer                │
-│  Sentence-Trans.  →  Local embedding models (BGE)          │
-│  PyTorch          →  Deep learning runtime                  │
-│  BM25 (rank-bm25) →  Classical keyword retrieval            │
-│  SQLite           →  Document metadata storage              │
-│  OpenAI/Groq      →  LLM providers with fallback            │
-└─────────────────────────────────────────────────────────────┘
-```
-
-### Frontend
-```
-┌─────────────────────────────────────────────────────────────┐
-│  React 18         →  Component-based UI library             │
-│  TypeScript       →  Type-safe development                  │
-│  Vite             →  Lightning-fast build tool              │
-│  Tailwind CSS     →  Utility-first styling                  │
-│  Zustand          →  Lightweight state management           │
-│  React Router     →  Client-side navigation                 │
-│  Lucide React     →  Beautiful icon system                  │
-└─────────────────────────────────────────────────────────────┘
-```
-
-### Infrastructure
-```
-┌─────────────────────────────────────────────────────────────┐
-│  Docker Compose   →  Multi-service orchestration            │
-│  Nginx (ready)    →  Reverse proxy / static serving         │
-│  Health Checks    →  Automatic container recovery           │
-│  Volume Mounts    →  Persistent data across restarts        │
-└─────────────────────────────────────────────────────────────┘
-```
-
----
-
-## 🐳 Quick Start
-
-### Prerequisites
-- Docker & Docker Compose
-- 4GB+ RAM (for ML models)
-- API keys for OpenAI or Groq
-
-### 1. Clone & Configure
 ```bash
-git clone https://github.com/Touqeer3417/corrective-rag-.git
-cd corrective-rag-
-
-# Create environment file
-cp backend/.env.example backend/.env
+cp .env.example .env            # fill in SECRET_KEY, BOOTSTRAP_ADMIN_PASSWORD, POSTGRES_PASSWORD,
+                                # MINIO_ROOT_PASSWORD and an LLM key (OPENAI_API_KEY or GROQ_API_KEY)
+docker compose up --build
 ```
 
-### 2. Add API Keys
-Edit `backend/.env`:
-```env
-# Choose your LLM provider: openai | groq | local
-LLM_PROVIDER=groq
-GROQ_API_KEY=your_groq_key_here
-GROQ_MODEL=llama-3.1-70b-versatile
+Open <http://localhost:5173> and sign in with `BOOTSTRAP_ADMIN_USERNAME` / `BOOTSTRAP_ADMIN_PASSWORD`.
+Only `127.0.0.1` ports are published (web 5173, API 8000, Qdrant dashboard 6333, MinIO console 9001).
 
-# Or use OpenAI
-# LLM_PROVIDER=openai
-# OPENAI_API_KEY=sk-your-key
-# OPENAI_LLM_MODEL=gpt-4o-mini
+### B. Local development (no Docker)
 
-# Embeddings (openai | local | huggingface)
-EMBEDDING_PROVIDER=openai
-OPENAI_API_KEY=sk-your-key  # Shared key for embeddings + LLM
-
-# Optional: Redis for caching (improves speed significantly)
-REDIS_URL=redis://redis:6379/0
-CACHE_ENABLED=true
-```
-
-### 3. Launch Everything
 ```bash
-docker-compose up -d
+# backend  (Python 3.11)
+cd backend
+python -m venv .venv && .venv/Scripts/activate        # Linux/macOS: source .venv/bin/activate
+pip install -r requirements.txt                       # exact, hash-pinned versions (API + local ML + test tools)
+cp .env.example .env                                  # then edit (LLM key, admin password, ...)
+uvicorn app.main:app --reload                         # http://localhost:8000/docs (development only)
+
+# frontend  (Node 20+)
+cd frontend
+npm ci
+npm run dev                                           # http://localhost:5173 ; /api is proxied to :8000
 ```
 
-### 4. Access the App
-| Service | URL | Description |
-|---------|-----|-------------|
-| 🎨 Frontend | http://localhost:5173 | React web app |
-| 🔧 Backend API | http://localhost:8000/api/v1 | FastAPI endpoints |
-| 📚 API Docs | http://localhost:8000/docs | Swagger UI |
-| 🔴 Qdrant | http://localhost:6333 | Vector DB dashboard |
+Development defaults need no infrastructure: SQLite, local files, embedded Qdrant, and an in-process
+indexing thread pool (`JOB_QUEUE_BACKEND=inline`). Set `REDIS_URL` + `JOB_QUEUE_BACKEND=rq` and run
+`python -m app.jobs.worker` (Linux/macOS/WSL/Docker — RQ forks) to use the real queue.
 
----
+> **Upgrading an existing install?** (1) **Stop the old server** and back up `backend/data/` (a copy is all
+> you need). (2) On first start the new version runs its Alembic migrations in development; they *adopt* your
+> current `crag.db` in place and keep every row (verified on a copy of a real database), and existing uploads
+> keep working. (3) Authentication is on by default, so create a login: set `BOOTSTRAP_ADMIN_PASSWORD` in
+> `backend/.env`, or run `python -m app.cli users create --username you --role admin`.
 
-## 📡 API Endpoints
+## Security model
 
-### Chat
-```http
-POST /api/v1/chat
-Content-Type: application/json
+| Concern | What is implemented |
+|---|---|
+| Authentication | Username + password (Argon2id) → short-lived JWT bearer token (default 60 min, absolute session cap 12 h). Logout revokes the token; deactivation, role change and password change take effect immediately. No secret is ever shipped to the browser. |
+| Authorization | Roles `viewer` (chat, read) < `editor` (+ upload, re-index) < `admin` (+ delete, user management, metrics). Enforced server-side on every endpoint; the UI hides what you cannot do. |
+| Abuse / cost | Redis-backed sliding-window rate limits (chat, upload, delete, login per IP **and** per user), body-size limits applied *before* multipart parsing (anonymous uploads are rejected before a byte is read), per-request LLM-call / token / estimated-cost budgets, optional per-user daily token quota, timeouts on LLM, embeddings, Qdrant, Redis and the chat request. |
+| Uploads | Allow-listed type, MIME/extension consistency, magic bytes, DOCX structure + zip-bomb checks, text sanity, PDF page cap, sanitised names, validated **before** the 202 response. |
+| Prompt injection | Retrieved text is untrusted: sanitised, escaped, wrapped in a per-request boundary block, repeated rules after the context, heuristic flagging (`PROMPT_INJECTION_ACTION=flag\|drop\|off`), strict validation of the grader's JSON. |
+| Errors | Clients get `{"detail", "code", "request_id"}`; stack traces and exception text stay in structured server logs (secrets redacted). |
+| Transport / browser | Swagger/ReDoc/OpenAPI disabled in production; CORS limited to `CORS_ORIGINS`; trusted hosts; HSTS, CSP, `nosniff`, `frame-ancestors 'none'`. |
+| Data safety | A dimension mismatch no longer **silently deletes the whole vector collection**; deletes fail loudly instead of orphaning searchable vectors; no `pickle` is read from Redis or disk. |
+| Secrets | Environment variables or Docker/Kubernetes secret files (`SECRETS_DIR`); `.env*` is git-ignored; CI scans for key-shaped strings. |
 
-{
-  "question": "What is the company leave policy?"
-}
+## Configuration
 
-# Response
-{
-  "answer": "Employees are entitled to 20 annual leave days...",
-  "confidence": 0.92,
-  "retry_count": 0,
-  "transformed_query": null,
-  "generation_metadata": {
-    "model": "llama-3.1-70b-versatile",
-    "tokens_used": 342,
-    "latency_ms": 1240
-  }
-}
-```
+All settings are validated (see `backend/app/config.py`). Templates: [`backend/.env.example`](backend/.env.example)
+(local), [`.env.example`](.env.example) (Compose), [`.env.production.example`](.env.production.example) (production).
+With `APP_ENV=production` the process **refuses to start** with an insecure or inconsistent configuration and
+prints every problem.
 
-### Streaming Chat
-```http
-POST /api/v1/chat/stream
-Content-Type: application/json
-
-{
-  "question": "Explain the IT security guidelines"
-}
-
-# SSE Stream
-data: {"type":"status","content":"Searching documents..."}
-data: {"type":"token","content":"The "}
-data: {"type":"token","content":"IT security "}
-data: {"type":"token","content":"guidelines require..."}
-data: {"type":"metadata","data":{"retry_count":0,"retrieval_score":0.89,"cached":false}}
-data: {"type":"done"}
-```
-
-### Document Upload
-```http
-POST /api/v1/documents/upload
-Content-Type: multipart/form-data
-
-file: @handbook.pdf
-
-# Response
-{
-  "success": true,
-  "message": "Document uploaded and indexed successfully",
-  "data": {
-    "document_id": "doc_abc123",
-    "filename": "handbook.pdf",
-    "chunk_count": 45,
-    "status": "indexed"
-  }
-}
-```
-
-### Batch Upload
-```http
-POST /api/v1/documents/upload-batch
-Content-Type: multipart/form-data
-
-files: @file1.pdf
-files: @file2.docx
-files: @file3.txt
-```
-
----
-
-## ⚙️ Configuration
-
-All settings are managed via `backend/.env` with Pydantic validation:
-
-| Variable | Default | Description |
-|----------|---------|-------------|
+| Variable | Default | Notes |
+|---|---|---|
+| `APP_ENV` | `development` | `development` \| `test` \| `production` |
+| `SECRET_KEY` | — | ≥ 32 random chars in production (signs login tokens) |
+| `AUTH_ENABLED` | `true` | may be `false` only outside production |
+| `BOOTSTRAP_ADMIN_USERNAME/PASSWORD` | — | creates the first admin if missing; never overwrites |
 | `LLM_PROVIDER` | `openai` | `openai` \| `groq` \| `local` |
-| `LLM_MODEL` | `gpt-4o-mini` | Model name for chosen provider |
-| `EMBEDDING_PROVIDER` | `openai` | `openai` \| `local` \| `huggingface` |
-| `CHUNK_SIZE` | `350` | Text chunk size for indexing |
-| `CHUNK_OVERLAP` | `100` | Overlap between chunks |
-| `TOP_K_HYBRID` | `50` | Initial retrieval candidates |
-| `TOP_K_RERANK` | `10` | Final documents for generation |
-| `RELEVANCE_THRESHOLD_HIGH` | `0.7` | Score to skip correction |
-| `RELEVANCE_THRESHOLD_LOW` | `0.45` | Score to trigger correction |
-| `CACHE_ENABLED` | `true` | Enable Redis + in-memory caching |
-| `WARMUP_ON_STARTUP` | `true` | Pre-load models at boot |
+| `EMBEDDING_PROVIDER` | `openai` | `openai` \| `local` \| `huggingface` (`hashing` = tests/eval only) |
+| `RERANKER_ENABLED` | `true` | needs the ML dependency layer |
+| `DATABASE_URL` | SQLite file | PostgreSQL required in production |
+| `JOB_QUEUE_BACKEND` | `inline` | `rq` required in production |
+| `STORAGE_BACKEND` | `local` | `s3` (any S3-compatible) required in production |
+| `REDIS_URL` | — | rate limits, queue, cache, locks; required in production |
+| `QDRANT_URL` / `QDRANT_HOST` | embedded (dev) | server required in production |
+| `CORS_ORIGINS`, `ALLOWED_HOSTS` | localhost / `*` | explicit https origins / hosts in production |
+| `RATE_LIMIT_*` | e.g. `20/minute` | chat, upload, delete, login |
+| `REQUEST_MAX_*`, `USER_DAILY_TOKEN_LIMIT` | see example | per-request tokens / calls / cost, daily quota |
+| `MAX_FILE_SIZE_MB`, `MAX_BATCH_FILES` | `50`, `20` | upload limits |
 
----
+### Dependencies match the configuration
 
-## 🎯 Performance Benchmarks
+Python dependencies are layered and hash-pinned: [`requirements/base.lock`](backend/requirements) (API + worker),
+`ml.lock` (adds `sentence-transformers`, `torch`, `transformers`), `dev.lock` (tests/lint). The code needs the
+ML layer only for `EMBEDDING_PROVIDER=local|huggingface`, `RERANKER_ENABLED=true` or `LLM_PROVIDER=local`;
+at startup the app verifies this and exits with a clear message otherwise (previously the lean "production"
+requirements lacked `sentence-transformers` while the reranker defaulted to **on**, so every chat request failed).
+Docker: `INSTALL_ML=true` builds the ML variant. Regenerate locks with `python scripts/lock_requirements.py`.
 
-Tested on a 4-core VM with 8GB RAM:
+## API
 
-| Metric | Traditional RAG | **Corrective RAG** | Improvement |
-|--------|-----------------|-------------------|-------------|
-| Avg Response Time | ~8.5s | **~3.2s** | ⬇️ 62% faster |
-| LLM API Calls / Query | 2-3 | **0.3** (cached) | ⬇️ 85% cheaper |
-| Answer Relevance (human) | 72% | **91%** | ⬆️ 26% better |
-| First Request Cold Start | 15s+ | **<10s** | ⬇️ 33% faster |
-| Concurrent Users | ~5 | **~20** | ⬆️ 4x scale |
+Base path `/api/v1`. `Authorization: Bearer <token>` is required except for `/auth/login`, `/health`, `/ready`.
 
----
+| Method & path | Role | Purpose |
+|---|---|---|
+| `POST /auth/login` · `/refresh` · `/logout` · `GET /auth/me` | — / any | session handling |
+| `GET/POST/PATCH /auth/users`, `POST /auth/change-password` | admin / self | user administration |
+| `POST /chat` | viewer | full answer + `citations` + `generation_metadata.usage` |
+| `POST /chat/stream` | viewer | SSE: `status`, `token`, `citation`, `metadata`, `error`, `done` |
+| `POST /documents/upload`, `/upload-batch` | editor | validate → store → queue; returns `document_id`, `job_id` (HTTP 202; 200 for a duplicate upload) |
+| `GET /documents`, `/documents/stats`, `/documents/{id}` | viewer | list (with real `total`), dashboard numbers, status + latest job |
+| `POST /documents/{id}/reindex` | editor | retry a failed document |
+| `DELETE /documents/{id}` | admin | removes metadata, vectors, BM25 entries and the stored file |
+| `GET /health` · `GET /ready` | public | liveness · readiness (**503** until models + dependencies are ready) |
+| `GET /system/status` · `/system/stats` | viewer / admin | readiness + queue depth, cache hit rates |
+| `GET /metrics` | admin or `METRICS_TOKEN` | Prometheus |
 
-## 🧪 Project Structure
+Streaming example: `data: {"type":"token","content":"Employees get "}` … `data: {"type":"citation","data":{"document_name":"hr.pdf","page_number":2,"pages":[2,3],…}}` … `data: {"type":"done"}`.
 
-```
-corrective-rag-
-├── 📁 backend/
-│   ├── app/
-│   │   ├── api/v1/           # REST endpoints (health, docs, chat)
-│   │   ├── core/             # Logging, exceptions, cache
-│   │   ├── rag/
-│   │   │   ├── graph.py      # LangGraph CRAG state machine
-│   │   │   ├── nodes.py      # 5 pipeline nodes with optimizations
-│   │   │   ├── edges.py      # Conditional routing logic
-│   │   │   ├── models.py     # LLM provider abstraction
-│   │   │   ├── prompts.py    # System prompts for each stage
-│   │   │   └── state.py      # Typed state definitions
-│   │   ├── retrieval/
-│   │   │   ├── hybrid.py     # RRF fusion + parallel search
-│   │   │   ├── dense.py      # Qdrant vector search
-│   │   │   ├── sparse.py     # BM25 keyword index
-│   │   │   ├── reranker.py   # BGE cross-encoder
-│   │   │   └── embeddings.py # OpenAI / local embedders
-│   │   ├── services/
-│   │   │   ├── chat_service.py      # Streaming + caching
-│   │   │   ├── document_service.py  # CRUD operations
-│   │   │   └── ingestion_service.py # PDF/DOCX/TXT parsing
-│   │   ├── schemas/          # Pydantic request/response models
-│   │   ├── config.py         # Settings with validation
-│   │   └── main.py           # FastAPI app factory
-│   ├── Dockerfile
-│   └── requirements.txt
-│
-├── 📁 frontend/
-│   ├── src/
-│   │   ├── pages/
-│   │   │   ├── Dashboard.tsx       # Animated stats overview
-│   │   │   ├── ChatPage.tsx        # Streaming chat interface
-│   │   │   ├── UploadPage.tsx      # Drag & drop upload
-│   │   │   └── DocumentLibrary.tsx # Document management
-│   │   ├── components/
-│   │   │   └── SplashScreen.tsx    # Branded intro animation
-│   │   ├── stores/
-│   │   │   └── useStore.ts         # Zustand global state
-│   │   ├── App.tsx
-│   │   └── main.tsx
-│   ├── Dockerfile
-│   └── package.json
-│
-├── docker-compose.yml          # 4-service orchestration
-└── README.md                   # You are here! 🎉
+## Observability
+
+Prometheus metrics (`/metrics`, worker on `WORKER_METRICS_PORT`) and one structured `chat_completed` log line per
+request: per-stage latency (`dense`, `sparse`, `retrieval`, `grading`, `query_transform`, `rerank`,
+`generation`, `generation_ttft`), LLM tokens and **estimated** cost per stage/model (price table + env override;
+unknown models report `null`, never an invented number), errors by stage, cache hit/miss per layer, rate-limit
+rejections, auth events, prompt-injection flags, ingestion outcomes/durations, queue depth, workers, documents
+by status. Each chat response also carries its own `usage` summary.
+
+## Testing, CI and RAG evaluation
+
+```bash
+cd backend  && pytest                                   # API, auth, rate limit, errors, jobs/recovery, storage, eval harness
+cd backend  && python -m evals.run && python -m evals.check_regression   # RAG quality gate
+cd frontend && npm run typecheck && npm test && npm run build
+python scripts/validate_deploy_config.py                # compose / nginx / lockfile / env validation
+python scripts/check_repo_hygiene.py                    # no bytecode, no .env, no secrets
 ```
 
----
+GitHub Actions (`.github/workflows/ci.yml`) runs all of the above plus `docker compose config`, a real `nginx -t`
+and image builds. **RAG evaluation** ([`backend/evals`](backend/evals/README.md)): 46 questions over a 9-document
+corpus (factoid, paraphrase, numeric, multi-document, page-specific, unanswerable, prompt-injection) measuring
+Recall@K / hit-rate / MRR, citation precision/recall/page accuracy, answer accuracy, abstention accuracy and
+faithfulness. The CI gate runs *offline and deterministically* (hashing embedder + extractive LLM) and fails
+the build when a metric drops below `baseline.json` (or a hard floor). It protects retrieval, chunking, citation
+and prompt plumbing; **real-LLM faithfulness** is measured with `python -m evals.run --llm live --judge llm`
+(manual / weekly workflow, costs API credits).
 
-## 🧠 How CRAG Works (Step by Step)
+## Deployment
+
+See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md): production Compose stack (only the proxy is published, Docker
+secrets, internal data network, TLS), Vercel option, migrations, backups, scaling, alerts and a runbook.
+
+## Project structure
 
 ```
-┌────────────────────────────────────────────────────────────────┐
-│  STEP 1: HYBRID RETRIEVAL                                      │
-│  ├── Dense: Query → Embedding → Qdrant ANN Search (Top 50)    │
-│  ├── Sparse: Query → BM25 Keyword Search (Top 50)              │
-│  └── Fuse: Reciprocal Rank Fusion combines both lists          │
-├────────────────────────────────────────────────────────────────┤
-│  STEP 2: 3-TIER RELEVANCE GRADING                              │
-│  ├── Tier 1 (FREE): Embedding cosine similarity pre-filter     │
-│  │   → Filters docs, sorts by similarity, skips if confident   │
-│  ├── Tier 2 (FREE): Fast path — if top doc > 0.90 similarity  │
-│  │   → Skip LLM entirely, save 2-3 seconds                     │
-│  └── Tier 3 (1 LLM call): Batch grade top-N docs via JSON      │
-│      → 1 batched call instead of N individual calls            │
-├────────────────────────────────────────────────────────────────┤
-│  STEP 3: INTELLIGENT ROUTING                                   │
-│  ├── Score ≥ 0.65  → Reranker → Generate Answer ✅            │
-│  ├── Score < 0.40  → Transform Query → Retry Retrieval 🔄     │
-│  └── Max retries   → Graceful "insufficient evidence" ⚠️      │
-├────────────────────────────────────────────────────────────────┤
-│  STEP 4: QUERY TRANSFORMATION (when needed)                    │
-│  ├── Heuristic: Add domain keywords (HR → human resources)     │
-│  └── LLM Rewrite: Generate more specific search query          │
-├────────────────────────────────────────────────────────────────┤
-│  STEP 5: RERANKING & GENERATION                                │
-│  ├── Cross-encoder reranks top documents (or fast-path skip)   │
-│  ├── Context builder assembles top 8 chunks with metadata      │
-│  └── LLM generates grounded answer with streaming tokens       │
-└────────────────────────────────────────────────────────────────┘
+backend/app/
+  api/            routers (auth, chat, documents, health), middleware, error handlers
+  core/           config helpers: auth, rate limiting, budgets, cache, metrics, tracing, locks, lifecycle
+  db/             SQLAlchemy models + Alembic helpers        backend/alembic/  migrations
+  ingestion/      loaders, cleaner, chunker (page-exact for PDFs)
+  jobs/           queue (RQ / inline), tasks, worker, recovery sweep
+  rag/            LangGraph graph, nodes, prompt builder (injection hardening), LLM providers
+  retrieval/      embeddings, dense, BM25 (shared index), hybrid RRF, reranker
+  services/       chat, upload, ingestion, documents          storage/  stores (SQL, S3/local, Qdrant)
+backend/evals/    dataset, corpus builder, metrics, runner, regression gate
+backend/tests/    unit · api · integration · evals
+frontend/src/     pages · components (upload/, ErrorBoundary, Toast, …) · services (one API client) · stores · hooks
+frontend/nginx/   production Nginx templates (HTTP / HTTPS)        scripts/   validators, lock tooling
 ```
 
----
+## Known limitations
 
-## 🎨 Screenshots
+* BM25 is rebuilt in memory from a shared JSON index on every write: fine for tens of thousands of chunks, not millions.
+* `rank-bm25`'s Okapi IDF is ≤ 0 for terms present in half or more of a **1–2 chunk** corpus, so BM25 contributes nothing there (dense search still works).
+* RQ workers need a POSIX OS (Docker/Linux/WSL); on Windows use `JOB_QUEUE_BACKEND=inline` for development.
+* Behind `docker compose --scale backend=N`, Nginx resolves `backend` once at start; use an external load balancer for multiple API replicas.
+* Redis, PostgreSQL, S3 and Docker paths are covered by `fakeredis`, SQLite, `moto` and static/CI validation in this repository's tests; run the CI pipeline (or the live evaluation) against your own infrastructure before relying on them.
 
-> *Coming soon — add your own screenshots here!*
+## License
 
-| Dashboard | Chat Interface | Upload |
-|-----------|---------------|--------|
-| ![Dashboard](docs/screenshots/dashboard.png) | ![Chat](docs/screenshots/chat.png) | ![Upload](docs/screenshots/upload.png) |
-
----
-
-## 🔮 Future Roadmap
-
-- [ ] **Web Search Fallback** — Auto-search internet when docs are insufficient
-- [ ] **Multi-Tenant Support** — Organization-based document isolation
-- [ ] **Chat History** — Persistent conversation threads with context
-- [ ] **Admin Panel** — User management, analytics, and model tuning
-- [ ] **Voice Input** — Speech-to-text for hands-free querying
-- [ ] **Mobile App** — React Native companion app
-- [ ] **RAG Evaluation** — Built-in benchmark suite for pipeline tuning
-
----
-
-## 🤝 Contributing
-
-Contributions are welcome! This project follows clean architecture principles:
-
-1. **Fork** the repository
-2. **Create** a feature branch: `git checkout -b feature/amazing-feature`
-3. **Commit** your changes: `git commit -m 'Add amazing feature'`
-4. **Push** to the branch: `git push origin feature/amazing-feature`
-5. **Open** a Pull Request
-
-Please ensure:
-- ✅ Code passes `pytest` tests
-- ✅ Type hints are present
-- ✅ Docstrings follow Google style
-- ✅ No hardcoded secrets
-
----
-
-## 📄 License
-
-This project is licensed under the **MIT License** — see [LICENSE](LICENSE) for details.
-
----
-
-## 🙏 Acknowledgments
-
-- [LangGraph](https://github.com/langchain-ai/langgraph) for the graph-based agent framework
-- [Qdrant](https://qdrant.tech/) for the blazing-fast vector database
-- [BAAI](https://github.com/FlagOpen/FlagEmbedding) for the BGE embedding & reranking models
-- [Groq](https://groq.com/) for ultra-fast LLM inference
-
----
-
-<div align="center">
-
-**Built with ❤️ by [Touqeer3417](https://github.com/Touqeer3417)**
-
-<p>
-  <a href="https://github.com/Touqeer3417/corrective-rag-/stargazers">⭐ Star this repo</a> ·
-  <a href="https://github.com/Touqeer3417/corrective-rag-/issues">🐛 Report a bug</a> ·
-  <a href="https://github.com/Touqeer3417/corrective-rag-/fork">🍴 Fork it</a>
-</p>
-
-<img src="https://capsule-render.vercel.app/api?type=waving&color=0:0d1117,50:161b22,100:0d1117&height=100&section=footer"/>
-
-</div>
+MIT

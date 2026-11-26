@@ -1,6 +1,5 @@
 """Text cleaning and normalization utilities."""
 import re
-from typing import List
 
 from app.core.logging import get_logger
 

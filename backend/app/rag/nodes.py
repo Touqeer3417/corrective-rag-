@@ -1,6 +1,5 @@
 """LangGraph node implementations for CRAG workflow WITH CACHING + SPEED OPTIMIZATIONS."""
 import hashlib
-import json
 from typing import List, Optional
 
 import numpy as np
@@ -8,15 +7,23 @@ import numpy as np
 from app.config import get_settings
 from app.core.logging import get_logger
 from app.core.cache import get_grade_cache, _make_key
+from app.core.exceptions import BudgetExceededError
+from app.core.metrics import CORRECTIVE_RETRIES, PIPELINE_ERRORS
+from app.core.singleton import singleton
+from app.core.tracing import get_trace, stage_timer
+from app.rag.context import (
+    build_answer_prompt,
+    build_grader_prompt,
+    is_abstention,
+    parse_batch_grades,
+    sanitize_untrusted_text,
+)
 from app.rag.state import RAGState
 from app.rag.models import get_llm_provider
 from app.rag.prompts import (
     BATCH_GRADER_SYSTEM_PROMPT,
-    BATCH_GRADER_USER_TEMPLATE,
     TRANSFORM_SYSTEM_PROMPT,
     TRANSFORM_USER_TEMPLATE,
-    RESPONDER_SYSTEM_PROMPT,
-    RESPONDER_USER_TEMPLATE,
     INSUFFICIENT_EVIDENCE_MESSAGE,
 )
 from app.retrieval.hybrid import get_hybrid_retriever
@@ -24,6 +31,21 @@ from app.retrieval.reranker import get_reranker
 from app.retrieval.embeddings import get_embedding_model
 
 logger = get_logger("rag.nodes")
+
+
+def _timed(stage: str):
+    """Record the wall time of a node into the request trace + Prometheus."""
+
+    def decorator(func):
+        def wrapper(self, state):
+            with stage_timer(stage):
+                return func(self, state)
+
+        wrapper.__name__ = func.__name__
+        wrapper.__doc__ = func.__doc__
+        return wrapper
+
+    return decorator
 
 
 class RAGNodes:
@@ -51,15 +73,17 @@ class RAGNodes:
             state["documents"] = docs
             state["error"] = None
         except Exception as e:
-            logger.error(f"Retrieval failed: {e}")
+            logger.error("Retrieval failed: %s", type(e).__name__, exc_info=True)
+            PIPELINE_ERRORS.labels(stage="retrieval", error=type(e).__name__).inc()
             state["documents"] = []
-            state["error"] = f"Retrieval error: {str(e)}"
+            state["error"] = "retrieval_error"
 
         return state
 
     # ========================================================================
     # NODE: Grade Documents (PRODUCTION-GRADE 3-TIER: Embedding + Batch LLM)
     # ========================================================================
+    @_timed("grading")
     def grade_documents(self, state: RAGState) -> RAGState:
         """Node: Optimized relevance grading — Embedding pre-filter + 1 batched LLM call.
 
@@ -207,16 +231,8 @@ class RAGNodes:
             }
             return state
 
-        doc_parts = []
-        for i, doc in enumerate(docs_to_grade):
-            text = doc.text[:max_chars]
-            if len(doc.text) > max_chars:
-                text += "... [truncated]"
-            meta = f"Source: {doc.document_name}"
-            if doc.page_number:
-                meta += f", Page {doc.page_number}"
-            doc_parts.append(f"--- DOC [{i}] | {meta} ---\n{text}\n")
-        documents_block = "\n".join(doc_parts)
+        # Untrusted chunk text is sanitised + isolated in a data block (see rag/context.py).
+        documents_block, user_prompt = build_grader_prompt(question, docs_to_grade, max_chars)
 
         # ======================================================================
         # Cache check (optimized key using SHA256 hash — no giant strings)
@@ -247,11 +263,6 @@ class RAGNodes:
         # ======================================================================
         logger.info(f"[GRADER] Grading {len(docs_to_grade)} documents in 1 batched LLM call")
 
-        user_prompt = BATCH_GRADER_USER_TEMPLATE.format(
-            question=question,
-            documents=documents_block,
-        )
-
         graded: List = []
         scores: List[float] = []
         kept_indices: List[int] = []
@@ -272,27 +283,11 @@ class RAGNodes:
                 temperature=0.0,
                 max_tokens=grade_max_tokens,
                 json_mode=True,
+                stage="grading",
             )
 
-            text = result["text"].strip()
-            if "```json" in text:
-                text = text.split("```json")[1].split("```")[0].strip()
-            elif "```" in text:
-                text = text.split("```")[1].split("```")[0].strip()
-
-            batch_result = json.loads(text)
-            grades = batch_result.get("grades", [])
-            needs_web_search = batch_result.get("needs_web_search", False)
-            overall_assessment = batch_result.get("overall_assessment", "")
-
-            grade_map = {}
-            for g in grades:
-                try:
-                    idx = int(g.get("doc_index", -1))
-                    if 0 <= idx < len(docs_to_grade):
-                        grade_map[idx] = g
-                except (ValueError, TypeError):
-                    continue
+            # Strict validation: scores clamped to [0,1], indices bounded.
+            grade_map, needs_web_search, overall_assessment = parse_batch_grades(result["text"], len(docs_to_grade))
 
             relevant_count = 0
 
@@ -300,9 +295,9 @@ class RAGNodes:
                 grade = grade_map.get(i)
 
                 if grade:
-                    score = float(grade.get("score", 0.0))
-                    relevant = grade.get("relevant", False)
-                    reason = grade.get("reason", "")
+                    score = grade["score"]
+                    relevant = grade["relevant"]
+                    reason = grade["reason"]
                 else:
                     # Fallback: use embedding score if available, else neutral 0.5
                     if pre_filter_applied and i < len(embedding_scores):
@@ -354,7 +349,11 @@ class RAGNodes:
                 logger.info(f"[GRADE CACHE] Stored result for {len(docs_to_grade)} docs")
 
         except Exception as e:
-            logger.error(f"[GRADER] Batched grading failed: {e}. Falling back.")
+            if isinstance(e, BudgetExceededError):
+                raise
+            logger.error("[GRADER] Batched grading failed (%s). Falling back.", type(e).__name__)
+            PIPELINE_ERRORS.labels(stage="grading", error=type(e).__name__).inc()
+            get_trace().note_degraded("grading")
 
             # Smart fallback: if pre-filter was applied, use embedding scores
             if pre_filter_applied and embedding_scores:
@@ -367,7 +366,7 @@ class RAGNodes:
                         graded.append(doc)
                         scores.append(score)
                 grading_metadata["fallback_used"] = True
-                grading_metadata["error"] = str(e)
+                grading_metadata["error"] = type(e).__name__
                 grading_metadata["relevant_docs"] = len(graded)
             else:
                 # Ultimate fallback: keep all with neutral score
@@ -376,7 +375,7 @@ class RAGNodes:
                     graded.append(doc)
                     scores.append(0.5)
                 grading_metadata["fallback_used"] = True
-                grading_metadata["error"] = str(e)
+                grading_metadata["error"] = type(e).__name__
                 grading_metadata["relevant_docs"] = len(docs_to_grade)
 
         state["graded_documents"] = graded
@@ -389,6 +388,7 @@ class RAGNodes:
     # ========================================================================
     # NODE: Transform Query  (HEURISTIC FAST PATH ADDED)
     # ========================================================================
+    @_timed("query_transform")
     def transform_query(self, state: RAGState) -> RAGState:
         """Node: Query transformation for corrective retrieval.
         
@@ -410,7 +410,8 @@ class RAGNodes:
             if expanded != question:
                 state["transformed_query"] = expanded
                 state["retry_count"] = retry_count + 1
-                logger.info(f"[TRANSFORM] HEURISTIC fast path: {expanded[:60]}...")
+                CORRECTIVE_RETRIES.inc()
+                logger.info("[TRANSFORM] HEURISTIC fast path")
                 return state
 
         # LLM-based rewrite (slower, but more intelligent)
@@ -427,13 +428,20 @@ class RAGNodes:
                 user_prompt=prompt,
                 temperature=0.3,
                 max_tokens=100,
+                stage="query_transform",
             )
-            transformed = result["text"].strip().strip('"').strip("'")
+            # The rewrite is LLM output: collapse to one short line before it is used as a search query.
+            cleaned = sanitize_untrusted_text(result["text"]).replace("&lt;", " ").replace("&gt;", " ")
+            transformed = " ".join(cleaned.split()[:50]).strip('"').strip("'") or question
             state["transformed_query"] = transformed
             state["retry_count"] = retry_count + 1
-            logger.info(f"[TRANSFORM] New query: {transformed[:60]}...")
+            CORRECTIVE_RETRIES.inc()
+            logger.info("[TRANSFORM] LLM rewrite produced a new query")
         except Exception as e:
-            logger.error(f"Query transformation failed: {e}")
+            if isinstance(e, BudgetExceededError):
+                raise
+            logger.error("Query transformation failed: %s", type(e).__name__)
+            PIPELINE_ERRORS.labels(stage="query_transform", error=type(e).__name__).inc()
             state["transformed_query"] = f"{question} company policy procedure"
             state["retry_count"] = retry_count + 1
 
@@ -474,6 +482,7 @@ class RAGNodes:
     # ========================================================================
     # NODE: Rerank Documents  (FAST PATH — skip cross-encoder when confident)
     # ========================================================================
+    @_timed("rerank")
     def rerank_documents(self, state: RAGState) -> RAGState:
         """Node: Cross-encoder reranking — WITH FAST PATH."""
         docs = state.get("graded_documents", [])
@@ -515,7 +524,9 @@ class RAGNodes:
             )
             state["reranked_documents"] = reranked
         except Exception as e:
-            logger.error(f"Reranking failed: {e}")
+            logger.error("Reranking failed: %s", type(e).__name__)
+            PIPELINE_ERRORS.labels(stage="rerank", error=type(e).__name__).inc()
+            get_trace().note_degraded("rerank")
             state["reranked_documents"] = sorted(
                 docs, key=lambda x: x.score or 0.0, reverse=True
             )[:settings.top_k_rerank]
@@ -527,6 +538,7 @@ class RAGNodes:
     # ========================================================================
     # NODE: Generate Answer
     # ========================================================================
+    @_timed("generation")
     def generate_answer(self, state: RAGState) -> RAGState:
         """Node: Generate grounded answer without citations."""
         docs = state.get("reranked_documents", [])
@@ -546,29 +558,23 @@ class RAGNodes:
             }
             return state
 
-        context_parts = []
-        for i, doc in enumerate(docs[:8], 1):
-            context_parts.append(
-                f"[Document {i}] {doc.document_name} (Page {doc.page_number or 'N/A'}):\n{doc.text[:800]}"
-            )
-        context = "\n\n".join(context_parts)
+        built = build_answer_prompt(question, docs)
 
-        prompt = RESPONDER_USER_TEMPLATE.format(context=context, question=question)
-
-        logger.info(f"[RESPONDER] Generating answer with {len(docs)} documents")
+        logger.info("[RESPONDER] Generating answer with %d documents", len(built.items))
 
         try:
             result = self.llm.generate(
-                system_prompt=RESPONDER_SYSTEM_PROMPT,
-                user_prompt=prompt,
+                system_prompt=built.system,
+                user_prompt=built.user,
                 temperature=0.4,
-                max_tokens=2048,
+                max_tokens=get_settings().llm_max_tokens,
+                stage="generation",
             )
 
             answer = result["text"].strip()
 
             state["answer"] = answer
-            state["citations"] = []
+            state["citations"] = [] if is_abstention(answer) else built.citations
             state["generation_metadata"] = {
                 "model": result.get("model", "unknown"),
                 "tokens_used": result.get("tokens_used", 0),
@@ -576,20 +582,17 @@ class RAGNodes:
             }
 
         except Exception as e:
-            logger.error(f"Answer generation failed: {e}")
+            if isinstance(e, BudgetExceededError):
+                raise
+            logger.error("Answer generation failed: %s", type(e).__name__, exc_info=True)
+            PIPELINE_ERRORS.labels(stage="generation", error=type(e).__name__).inc()
             state["answer"] = "I apologize, but I encountered an error while generating the answer. Please try again."
             state["citations"] = []
-            state["error"] = str(e)
+            state["error"] = "generation_error"
 
         return state
 
 
-# Singleton instance
-_nodes_instance: Optional[RAGNodes] = None
-
-
+@singleton
 def get_rag_nodes() -> RAGNodes:
-    global _nodes_instance
-    if _nodes_instance is None:
-        _nodes_instance = RAGNodes()
-    return _nodes_instance
+    return RAGNodes()

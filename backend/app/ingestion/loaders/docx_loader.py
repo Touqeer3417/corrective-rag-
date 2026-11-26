@@ -3,7 +3,6 @@ from pathlib import Path
 from typing import List, Tuple
 
 from docx import Document
-from docx.enum.text import WD_PARAGRAPH_ALIGNMENT
 
 from app.core.logging import get_logger
 from app.core.exceptions import IngestionError
@@ -60,4 +59,5 @@ def load_docx(file_path: str) -> Tuple[str, List[dict]]:
         return full_text, elements
 
     except Exception as e:
-        raise IngestionError(f"Failed to load DOCX {file_path}: {e}")
+        logger.exception("Failed to load DOCX %s", Path(file_path).name)
+        raise IngestionError("The DOCX file could not be read (it may be corrupt).") from e

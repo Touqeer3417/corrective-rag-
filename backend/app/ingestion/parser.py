@@ -1,6 +1,6 @@
 """Document parser router - dispatches to appropriate loader."""
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 from app.core.logging import get_logger
 from app.core.exceptions import IngestionError
@@ -12,6 +12,28 @@ from app.ingestion.chunker import get_chunker
 from app.schemas.document import DocumentChunk
 
 logger = get_logger("ingestion.parser")
+
+
+def _pdf_page_spans(cleaned_text: str, pages: List[dict]) -> Optional[List[Tuple[int, int, int]]]:
+    """``(start, end, page_number)`` of every PDF page inside ``cleaned_text``.
+
+    Pages are cleaned individually and located sequentially in the cleaned full
+    text, so the spans stay valid whatever ``clean_text`` removed.  Pages that
+    contain no text (scans, blanks) simply have no span.
+    """
+    spans: List[Tuple[int, int, int]] = []
+    cursor = 0
+    for page in pages:
+        page_text = clean_text(page.get("text") or "", aggressive=False)
+        if not page_text:
+            continue
+        start = cleaned_text.find(page_text[:80], cursor)
+        if start < 0:
+            continue
+        end = min(len(cleaned_text), start + len(page_text))
+        spans.append((start, end, page["page_number"]))
+        cursor = start + 1
+    return spans or None
 
 
 def parse_document(
@@ -57,6 +79,7 @@ def parse_document(
         document_name=document_name,
         file_type=file_type,
         page_metadata=metadata,
+        page_spans=_pdf_page_spans(cleaned_text, metadata) if file_type == "pdf" else None,
     )
 
     logger.info(f"Parsed {document_name}: {page_count} pages, {len(chunks)} chunks")

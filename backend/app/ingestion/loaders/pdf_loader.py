@@ -5,6 +5,7 @@ from typing import List, Tuple
 
 import pdfplumber
 
+from app.config import get_settings
 from app.core.logging import get_logger
 from app.core.exceptions import IngestionError
 
@@ -28,6 +29,9 @@ def load_pdf(file_path: str) -> Tuple[str, List[dict]]:
 
         with pdfplumber.open(file_path) as pdf:
             total_pages = len(pdf.pages)
+            max_pages = get_settings().max_pdf_pages
+            if total_pages > max_pages:
+                raise IngestionError(f"The PDF has {total_pages} pages; the limit is {max_pages}.")
 
             logger.info(
                 f"Starting PDF extraction: {Path(file_path).name}, "
@@ -45,6 +49,9 @@ def load_pdf(file_path: str) -> Tuple[str, List[dict]]:
                 pages_metadata.append(
                     {
                         "page_number": page_number,
+                        # reference to the string already held in full_text_parts (no extra
+                        # memory); lets the parser map chunks to their exact page
+                        "text": text,
                     }
                 )
 
@@ -64,11 +71,9 @@ def load_pdf(file_path: str) -> Tuple[str, List[dict]]:
 
         return full_text, pages_metadata
 
+    except IngestionError:
+        raise
     except Exception as e:
-        logger.exception(
-            f"Failed to load PDF {file_path}: {e}"
-        )
-
-        raise IngestionError(
-            f"Failed to load PDF {file_path}: {e}"
-        ) from e
+        logger.exception("Failed to load PDF %s", Path(file_path).name)
+        # The message is shown to users: no server paths, no library internals.
+        raise IngestionError("The PDF could not be read (it may be corrupt or encrypted).") from e

@@ -94,29 +94,69 @@
   }
 }
 
-/* Splash screen keyframes */
-@keyframes fadeInUp {
-  from {
-    opacity: 0;
-    transform: translateY(20px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
+/* Splash screen: CSS only, no JavaScript animation loop. */
+.splash-bar {
+  animation: splash-slide 1.2s ease-in-out infinite;
 }
 
-@keyframes fadeIn {
-  from { opacity: 0; }
-  to { opacity: 1; }
+.splash-logo {
+  animation: splash-pulse 2s ease-in-out infinite;
 }
 
-/* Smooth transitions for all interactive elements */
+@keyframes splash-slide {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(300%); }
+}
+
+@keyframes splash-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.65; }
+}
+
+/* Smooth transitions for interactive elements */
 button, input, a {
   @apply transition-all duration-200;
 }
 
-/* Focus states */
-input:focus, button:focus-visible {
-  @apply outline-none ring-2 ring-cyan-500/20 ring-offset-2 ring-offset-slate-950;
+/*
+ * Focus indicators (WCAG 2.4.7 / 1.4.11).
+ * The previous rule drew a 20%-opacity ring that was practically invisible and removed the outline
+ * on inputs. Every interactive element now gets a solid, high-contrast keyboard focus ring.
+ * (Specificity is deliberately higher than Tailwind's `outline-none` utility.)
+ */
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[role='button']:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid #22d3ee; /* cyan-400, 11:1 against the slate-950 background */
+  outline-offset: 2px;
+}
+
+/* Mouse users do not need a ring on the programmatically focused <main> (skip-link target). */
+main:focus {
+  outline: none;
+}
+
+/* Respect the OS "reduce motion" preference: no decorative animation or smooth scrolling. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .splash-bar {
+    width: 100%;
+    animation: none;
+  }
+
+  .splash-logo {
+    animation: none;
+  }
 }

@@ -1,84 +1,87 @@
-﻿# Python
+# =============================================================================
+# Python
+# =============================================================================
 __pycache__/
 *.py[cod]
 *$py.class
 *.so
 .Python
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
 *.egg-info/
-.installed.cfg
 *.egg
-.pytest_cache/
-.coverage
-htmlcov/
+.installed.cfg
+backend/build/
+backend/dist/
+wheels/
 
-# Virtual Environment
+# Virtual environments
 venv/
 env/
 ENV/
 .venv/
 crag/
 
-# Environment Variables & Secrets
+# Test / coverage / lint caches
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.ruff_cache/
+.mypy_cache/
+
+# =============================================================================
+# Secrets & environment files  (NEVER commit real values)
+# Only the *.example templates are tracked.
+# =============================================================================
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+!.env.*.example
+*.env
+secrets/
 *.pem
 *.key
+*.p12
+*.pfx
+deploy/certs/
 
-# IDE
+# =============================================================================
+# Runtime data & user content  (NEVER commit user files)
+# =============================================================================
+data/
+backend/data/
+qdrant_local/
+qdrant_storage/
+backend/evals/results/
+
+# =============================================================================
+# Frontend
+# =============================================================================
+node_modules/
+frontend/dist/
+frontend/coverage/
+frontend/.vite/
+*.tsbuildinfo
+npm-debug.log*
+yarn-error.log*
+
+# =============================================================================
+# Logs
+# =============================================================================
+*.log
+logs/
+
+# =============================================================================
+# IDE / OS
+# =============================================================================
 .vscode/
 .idea/
 *.swp
 *.swo
 *~
-
-# Uploads & User Data (NEVER commit user files)
-backend/data/uploads/
-backend/data/sqlite/
-backend/data/bm25/
-backend/data/qdrant_local/
-
-# Qdrant local storage
-qdrant_local/
-qdrant_storage/
-
-# Logs
-*.log
-logs/
-
-# OS
 .DS_Store
 Thumbs.db
 desktop.ini
 
-# Docker
+# Misc
 *.pid
-
-# Node (if frontend exists)
-node_modules/
-npm-debug.log
-yarn-error.log慢正湥⽤攮癮਍
-
-.env
-# Environment files
-.env
-*.env
-backend/.env
-backend/.env
-backend/.env
-
-.env
-*.env
-backend/.env

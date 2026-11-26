@@ -1,0 +1,42 @@
+# Runtime dependencies shared by the API process and the indexing worker.
+# Human-edited. The pinned, hash-verified resolution lives in base.lock
+# (regenerate with scripts/lock_requirements.py -- see README "Dependency locking").
+
+# --- HTTP API ---------------------------------------------------------------
+fastapi
+uvicorn[standard]
+pydantic
+pydantic-settings
+python-multipart
+httpx
+
+# --- Storage / retrieval ----------------------------------------------------
+qdrant-client
+rank-bm25
+numpy
+redis
+cachetools
+portalocker              # cross-process file locks (dev fallback when Redis is not configured)
+sqlalchemy
+alembic
+psycopg[binary]
+boto3
+
+# --- Ingestion --------------------------------------------------------------
+pdfplumber
+python-docx
+
+# --- RAG / LLM providers ----------------------------------------------------
+langgraph
+openai
+groq
+
+# --- Durable job queue ------------------------------------------------------
+rq
+
+# --- Security ---------------------------------------------------------------
+PyJWT
+argon2-cffi
+
+# --- Observability ----------------------------------------------------------
+prometheus-client

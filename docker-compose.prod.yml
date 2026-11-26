@@ -1,0 +1,204 @@
+# Production stack (single host). See docs/DEPLOYMENT.md for the full runbook.
+#
+#   1. cp .env.production.example .env.production   and fill it in
+#   2. create the secret files in ./secrets (see docs/DEPLOYMENT.md "Secrets")
+#   3. place the TLS certificate chain + key in ./deploy/certs  (fullchain.pem / privkey.pem)
+#   4. docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build
+#
+# Network exposure: ONLY the proxy publishes ports (80 -> redirect, 443). PostgreSQL, Redis, Qdrant and
+# MinIO live on an `internal` network with no route to the outside world and no published ports.
+# Secrets are Docker secrets (files under /run/secrets), never environment variables or image layers.
+name: crag-prod
+
+x-backend: &backend
+  image: crag-backend:${APP_VERSION:-1.0.0}
+  build:
+    context: ./backend
+    args:
+      INSTALL_ML: ${INSTALL_ML:-false}
+      TORCH_INDEX_URL: ${TORCH_INDEX_URL:-}
+  restart: unless-stopped
+  env_file: [.env.production]
+  environment:
+    APP_ENV: production
+    # Trust X-Forwarded-For only from the proxy network (never "*").
+    FORWARDED_ALLOW_IPS: 172.29.0.0/24
+  secrets: &backend-secrets
+    - secret_key
+    - database_url
+    - redis_url
+    - openai_api_key
+    - groq_api_key
+    - qdrant_api_key
+    - s3_access_key_id
+    - s3_secret_access_key
+    - bootstrap_admin_password
+    - metrics_token
+  read_only: true
+  tmpfs: [/tmp]
+  volumes: [appdata:/app/data]       # model cache / optional local storage
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  networks: [app, internal]
+
+services:
+  postgres:
+    image: postgres:16.4-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: crag
+      POSTGRES_DB: crag
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U crag -d crag"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    security_opt: ["no-new-privileges:true"]
+    networks: [internal]
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    # Password from a secret file; AOF persistence; noeviction because Redis holds the job queue.
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$(cat /run/secrets/redis_password)\" --maxmemory 512mb --maxmemory-policy noeviction"]
+    secrets: [redis_password]
+    volumes: [redisdata:/data]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$(cat /run/secrets/redis_password)\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    security_opt: ["no-new-privileges:true"]
+    networks: [internal]
+
+  qdrant:
+    image: qdrant/qdrant:v1.12.4
+    restart: unless-stopped
+    entrypoint: ["sh", "-c", "export QDRANT__SERVICE__API_KEY=\"$$(cat /run/secrets/qdrant_api_key)\"; exec ./entrypoint.sh"]
+    secrets: [qdrant_api_key]
+    volumes: [qdrantdata:/qdrant/storage]
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333'"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    security_opt: ["no-new-privileges:true"]
+    networks: [internal]
+
+  # Optional self-hosted S3 (profile "local-s3"). For real production prefer a managed bucket
+  # (AWS S3 / Cloudflare R2 / ...) with a scoped access key: leave S3_ENDPOINT_URL unset for AWS.
+  minio:
+    profiles: ["local-s3"]
+    image: minio/minio:RELEASE.2024-10-13T13-34-11Z
+    restart: unless-stopped
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER_FILE: /run/secrets/s3_access_key_id
+      MINIO_ROOT_PASSWORD_FILE: /run/secrets/s3_secret_access_key
+    secrets: [s3_access_key_id, s3_secret_access_key]
+    volumes: [miniodata:/data]
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    security_opt: ["no-new-privileges:true"]
+    networks: [internal]
+
+  migrate:
+    <<: *backend
+    restart: "no"
+    command: ["python", "-m", "app.cli", "db", "upgrade"]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  backend:
+    <<: *backend
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      qdrant: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/v1/ready', timeout=3).status == 200 else 1)"]
+      interval: 20s
+      timeout: 5s
+      start_period: 180s     # model warm-up; /ready stays 503 until it finishes
+      retries: 5
+    deploy:
+      resources:
+        limits: { memory: 2g }
+
+  worker:
+    <<: *backend
+    command: ["python", "-m", "app.jobs.worker"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      qdrant: { condition: service_healthy }
+    stop_grace_period: 60s   # let RQ finish / requeue the running job on SIGTERM
+    deploy:
+      resources:
+        limits: { memory: 3g }
+
+  proxy:
+    image: crag-frontend:${APP_VERSION:-1.0.0}
+    build:
+      context: ./frontend
+      args:
+        NGINX_CONF: https
+    restart: unless-stopped
+    environment:
+      SERVER_NAME: ${PUBLIC_HOST:?set PUBLIC_HOST in .env.production}
+      BACKEND_UPSTREAM: http://backend:8000
+      TLS_CERT: /etc/nginx/certs/fullchain.pem
+      TLS_KEY: /etc/nginx/certs/privkey.pem
+      CLIENT_MAX_BODY_SIZE: 210m
+    ports:
+      - "80:8080"
+      - "443:8443"
+    volumes:
+      - ./deploy/certs:/etc/nginx/certs:ro
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    depends_on:
+      backend: { condition: service_healthy }
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    networks:
+      app:
+        ipv4_address: 172.29.0.10
+
+networks:
+  app:
+    ipam:
+      config:
+        - subnet: 172.29.0.0/24
+  internal:
+    internal: true        # no route to the outside world
+
+secrets:
+  secret_key:               { file: ./secrets/secret_key }
+  database_url:             { file: ./secrets/database_url }
+  redis_url:                { file: ./secrets/redis_url }
+  redis_password:           { file: ./secrets/redis_password }
+  postgres_password:        { file: ./secrets/postgres_password }
+  openai_api_key:           { file: ./secrets/openai_api_key }
+  groq_api_key:             { file: ./secrets/groq_api_key }
+  qdrant_api_key:           { file: ./secrets/qdrant_api_key }
+  s3_access_key_id:         { file: ./secrets/s3_access_key_id }
+  s3_secret_access_key:     { file: ./secrets/s3_secret_access_key }
+  bootstrap_admin_password: { file: ./secrets/bootstrap_admin_password }
+  metrics_token:            { file: ./secrets/metrics_token }
+
+volumes:
+  pgdata:
+  redisdata:
+  qdrantdata:
+  miniodata:
+  appdata:

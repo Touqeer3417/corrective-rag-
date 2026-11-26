@@ -22,10 +22,21 @@ class DocumentUpload(BaseModel):
     document_id: str
     filename: str
     file_type: str
-    status: str  # "pending", "processing", "indexed", "error"
+    status: str  # "pending", "processing", "indexed", "error", "deleting"
     message: Optional[str] = None
     chunk_count: Optional[int] = None
     created_at: datetime
+
+
+class JobInfo(BaseModel):
+    """Latest indexing job of a document."""
+    job_id: str
+    status: str  # queued | running | succeeded | failed
+    attempts: int
+    max_attempts: int
+    last_error: Optional[str] = None
+    created_at: datetime
+    finished_at: Optional[datetime] = None
 
 
 class DocumentInfo(BaseModel):
@@ -40,12 +51,23 @@ class DocumentInfo(BaseModel):
     page_count: Optional[int] = None
     created_at: datetime
     updated_at: datetime
+    error_message: Optional[str] = None
+    job: Optional[JobInfo] = None
 
 
 class DocumentListResponse(BaseModel):
     """List of documents response."""
     documents: List[DocumentInfo]
     total: int
+
+
+class DocumentStats(BaseModel):
+    """Real aggregate numbers for the dashboard."""
+    total: int
+    by_status: Dict[str, int]
+    total_chunks: int
+    total_bytes: int
+    last_indexed_at: Optional[datetime] = None
 
 
 class DocumentDeleteResponse(BaseModel):

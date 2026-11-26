@@ -1,0 +1,14 @@
+# Optional LOCAL model stack. Install this layer ONLY when the runtime
+# configuration needs it:
+#   EMBEDDING_PROVIDER=local|huggingface   (SentenceTransformer embeddings)
+#   RERANKER_ENABLED=true                  (CrossEncoder reranker)
+#   LLM_PROVIDER=local                     (transformers text-generation)
+# The application verifies this at startup (app/core/dependency_check.py) and
+# refuses to start in production when the config and the installed packages
+# disagree.
+-r base.in
+
+sentence-transformers
+transformers
+torch
+accelerate

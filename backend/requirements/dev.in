@@ -1,0 +1,11 @@
+# Test / lint tooling. Layered on top of base.in so CI can run the whole suite
+# without the heavy ML stack (tests use the deterministic hashing embedder).
+-r base.in
+
+pytest
+pytest-asyncio
+pytest-cov
+fakeredis[lua]
+moto[s3]
+ruff
+pyyaml                  # scripts/validate_deploy_config.py

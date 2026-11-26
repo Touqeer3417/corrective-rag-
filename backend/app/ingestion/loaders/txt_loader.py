@@ -16,7 +16,7 @@ def load_txt(file_path: str) -> Tuple[str, list]:
         logger.info(f"Loaded TXT: {Path(file_path).name}, {len(text)} chars")
         return text, [{"page_number": 1, "text": text}]
     except Exception as e:
-        raise IngestionError(f"Failed to load TXT {file_path}: {e}")
+        raise IngestionError("The text file could not be read.") from e
 
 
 def load_md(file_path: str) -> Tuple[str, list]:
@@ -27,4 +27,4 @@ def load_md(file_path: str) -> Tuple[str, list]:
         logger.info(f"Loaded MD: {Path(file_path).name}, {len(text)} chars")
         return text, [{"page_number": 1, "text": text}]
     except Exception as e:
-        raise IngestionError(f"Failed to load MD {file_path}: {e}")
+        raise IngestionError("The markdown file could not be read.") from e

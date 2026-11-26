@@ -1,431 +1,237 @@
-"""Document upload and management endpoints."""
+"""Document upload and management endpoints.
 
-import asyncio
+Permissions: list/get/stats = viewer, upload/re-index = editor, delete = admin.
+Uploads are validated *synchronously* (type, size, magic bytes, structure) and
+then handed to the durable job queue; the response carries ``document_id`` and
+``job_id`` so clients can poll ``GET /documents/{id}`` for status.
+"""
+import hashlib
+import os
 import tempfile
 from pathlib import Path
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
-from fastapi import (
-    APIRouter,
-    BackgroundTasks,
-    Depends,
-    File,
-    HTTPException,
-    UploadFile,
-    status,
-)
+from fastapi import APIRouter, Depends, File, Path as PathParam, Query, Response, UploadFile, status
+from starlette.concurrency import run_in_threadpool
 
 from app.config import get_settings
-from app.core.exceptions import DocumentValidationError
-from app.core.logging import get_logger
-from app.dependencies import get_doc_service, get_ingest_service
-from app.schemas.common import APIResponse
-from app.schemas.document import (
-    DocumentDeleteResponse,
-    DocumentListResponse,
+from app.core.auth import Principal, require_role
+from app.core.exceptions import (
+    AppError,
+    BadRequestError,
+    DocumentValidationError,
+    NotFoundError,
+    PayloadTooLargeError,
 )
+from app.core.logging import get_logger
+from app.core.rate_limit import rate_limited
+from app.dependencies import get_doc_service, get_upload_svc
+from app.schemas.common import APIResponse
+from app.schemas.document import DocumentDeleteResponse, DocumentInfo, DocumentListResponse, DocumentStats
 from app.services.document_service import DocumentService
-from app.services.ingestion_service import IngestionService
-
+from app.services.upload_service import AcceptedUpload, UploadService
 
 logger = get_logger("api.documents")
-
 router = APIRouter()
+
+DocumentId = PathParam(..., pattern=r"^[A-Za-z0-9\-]{1,64}$", description="Document id")
+_STATUSES = "^(pending|processing|indexed|error|deleting)$"
 
 
 # ==========================================================================
 # Upload helpers
 # ==========================================================================
+async def _spool_upload(file: UploadFile, remaining_budget: Optional[int] = None) -> Tuple[str, int, str]:
+    """Stream the upload to a private temp file in 1 MiB chunks.
 
-async def _save_upload_to_temp(
-    file: UploadFile,
-) -> Tuple[str, int]:
+    Returns ``(path, size, sha256)``.  Enforces the per-file limit (and an
+    optional remaining batch budget) *while reading*, so an oversized upload is
+    aborted early instead of being fully buffered.
     """
-    Save uploaded file into a temporary file.
-
-    The file is copied in 1 MB chunks instead of loading the complete
-    document into RAM. This is important for large PDFs.
-    """
-
     settings = get_settings()
-
-    suffix = (
-        Path(file.filename).suffix
-        if file.filename
-        else ".tmp"
-    )
-
-    tmp_path = None
-    total_size = 0
-
+    limit = settings.max_file_size_bytes
+    if remaining_budget is not None:
+        limit = min(limit, remaining_budget)
+    digest = hashlib.sha256()
+    total = 0
+    fd, tmp_path = tempfile.mkstemp(prefix="crag-upload-", suffix=".part", dir=settings.upload_tmp_dir or None)
     try:
-        with tempfile.NamedTemporaryFile(
-            delete=False,
-            suffix=suffix,
-        ) as tmp:
-            tmp_path = tmp.name
-
-            while True:
-                # Read only 1 MB at a time.
-                data = await file.read(
-                    1024 * 1024
-                )
-
-                if not data:
-                    break
-
-                total_size += len(data)
-
-                # Prevent files larger than configured limit.
-                if (
-                    total_size
-                    > settings.max_file_size_bytes
-                ):
-                    raise DocumentValidationError(
-                        f"File exceeds maximum size of "
-                        f"{settings.max_file_size_mb} MB"
+        with os.fdopen(fd, "wb") as tmp:
+            while chunk := await file.read(1024 * 1024):
+                total += len(chunk)
+                if total > limit:
+                    raise PayloadTooLargeError(
+                        f"File exceeds the maximum size of {settings.max_file_size_mb} MB"
+                        if limit == settings.max_file_size_bytes
+                        else "The batch exceeds the maximum total size"
                     )
-
-                tmp.write(data)
-
-        logger.info(
-            f"Upload received: "
-            f"{file.filename} "
-            f"({total_size / 1024 / 1024:.2f} MB)"
-        )
-
-        return tmp_path, total_size
-
-    except Exception:
-        if tmp_path:
-            Path(tmp_path).unlink(
-                missing_ok=True
-            )
-
+                digest.update(chunk)
+                tmp.write(chunk)
+        return tmp_path, total, digest.hexdigest()
+    except BaseException:
+        Path(tmp_path).unlink(missing_ok=True)
         raise
 
 
-def _process_document_background(
-    tmp_path: str,
-    filename: str,
-    content_type: str,
-    ingest_service: IngestionService,
-) -> None:
-    """
-    Run document ingestion after the upload response has already
-    been returned to the frontend.
+def _accepted_payload(result: AcceptedUpload) -> dict:
+    return {
+        "document_id": result.document_id,
+        "job_id": result.job_id,
+        "filename": result.filename,
+        "file_size": result.file_size,
+        "status": result.status,
+        "duplicate": result.duplicate,
+    }
 
-    BackgroundTasks runs normal sync functions in a threadpool.
-    asyncio.run() is used because ingest_document() is async.
-    """
 
-    logger.info(
-        f"Background indexing started: {filename}"
-    )
-
+async def _accept_one(file: UploadFile, service: UploadService, principal: Principal, budget: Optional[int] = None) -> AcceptedUpload:
+    filename = file.filename or "unnamed"
+    tmp_path, size, sha = await _spool_upload(file, budget)
     try:
-        result = asyncio.run(
-            ingest_service.ingest_document(
-                file_path=tmp_path,
-                original_filename=filename,
-                content_type=content_type,
-            )
+        return await run_in_threadpool(
+            service.accept,
+            tmp_path,
+            filename,
+            file.content_type,
+            size,
+            sha,
+            None if principal.anonymous else principal.user_id,
         )
-
-        logger.info(
-            f"Background indexing completed: "
-            f"{filename} "
-            f"({result.chunk_count or 0} chunks)"
-        )
-
-    except Exception as e:
-        logger.exception(
-            f"Background indexing failed "
-            f"for {filename}: {e}"
-        )
-
     finally:
-        # Temporary upload is no longer required.
-        Path(tmp_path).unlink(
-            missing_ok=True
-        )
+        Path(tmp_path).unlink(missing_ok=True)
 
 
 # ==========================================================================
-# Single document upload
+# Upload
 # ==========================================================================
-
 @router.post(
     "/upload",
     response_model=APIResponse,
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(rate_limited("upload", "rate_limit_upload"))],
 )
 async def upload_document(
-    background_tasks: BackgroundTasks,
+    response: Response,
     file: UploadFile = File(...),
-    ingest_service: IngestionService = Depends(
-        get_ingest_service
-    ),
+    principal: Principal = Depends(require_role("editor")),
+    service: UploadService = Depends(get_upload_svc),
 ):
-    """
-    Receive a file and queue document indexing in the background.
+    """Validate and durably accept one file; indexing continues in the background."""
+    result = await _accept_one(file, service, principal)
+    if result.duplicate:
+        response.status_code = status.HTTP_200_OK
+        message = "This file was already uploaded; returning the existing document."
+    else:
+        message = "File uploaded successfully. Document indexing is queued and runs in the background."
+    return APIResponse(success=True, message=message, data=_accepted_payload(result))
 
-    IMPORTANT:
-    The frontend does NOT wait for PDF parsing, embeddings,
-    Qdrant indexing and BM25 indexing to finish.
-    """
-
-    tmp_path = None
-
-    try:
-        filename = (
-            file.filename
-            or "unnamed"
-        )
-
-        content_type = (
-            file.content_type
-            or "application/octet-stream"
-        )
-
-        # --------------------------------------------------------------
-        # Step 1: Receive file
-        # --------------------------------------------------------------
-        tmp_path, file_size = (
-            await _save_upload_to_temp(
-                file
-            )
-        )
-
-        # --------------------------------------------------------------
-        # Step 2: Start expensive indexing in background
-        # --------------------------------------------------------------
-        background_tasks.add_task(
-            _process_document_background,
-            tmp_path,
-            filename,
-            content_type,
-            ingest_service,
-        )
-
-        logger.info(
-            f"Document queued for indexing: "
-            f"{filename}"
-        )
-
-        # --------------------------------------------------------------
-        # Step 3: Return response immediately
-        # --------------------------------------------------------------
-        return APIResponse(
-            success=True,
-            message=(
-                "File uploaded successfully. "
-                "Document indexing is running in the background."
-            ),
-            data={
-                "filename": filename,
-                "file_size": file_size,
-                "status": "processing",
-            },
-        )
-
-    except DocumentValidationError as e:
-        if tmp_path:
-            Path(tmp_path).unlink(
-                missing_ok=True
-            )
-
-        logger.warning(
-            f"Upload validation error: {e}"
-        )
-
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(e),
-        )
-
-    except Exception as e:
-        if tmp_path:
-            Path(tmp_path).unlink(
-                missing_ok=True
-            )
-
-        logger.exception(
-            f"Unexpected upload error: {e}"
-        )
-
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=(
-                "Internal server error while "
-                "receiving the document"
-            ),
-        )
-
-
-# ==========================================================================
-# Batch upload
-# ==========================================================================
 
 @router.post(
     "/upload-batch",
     response_model=APIResponse,
     status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(rate_limited("upload", "rate_limit_upload"))],
 )
 async def upload_batch(
-    background_tasks: BackgroundTasks,
     files: List[UploadFile] = File(...),
-    ingest_service: IngestionService = Depends(
-        get_ingest_service
-    ),
+    principal: Principal = Depends(require_role("editor")),
+    service: UploadService = Depends(get_upload_svc),
 ):
-    """
-    Receive multiple files and queue them for background indexing.
-    """
+    """Accept several files. Each file is validated independently."""
+    settings = get_settings()
+    if len(files) > settings.max_batch_files:
+        raise BadRequestError(f"At most {settings.max_batch_files} files can be uploaded at once.")
 
-    queued = []
-    errors = []
-
+    queued, errors = [], []
+    budget = settings.max_batch_size_bytes
     for file in files:
-        tmp_path = None
-
         try:
-            filename = (
-                file.filename
-                or "unnamed"
-            )
-
-            content_type = (
-                file.content_type
-                or "application/octet-stream"
-            )
-
-            tmp_path, file_size = (
-                await _save_upload_to_temp(
-                    file
-                )
-            )
-
-            background_tasks.add_task(
-                _process_document_background,
-                tmp_path,
-                filename,
-                content_type,
-                ingest_service,
-            )
-
-            queued.append(
-                {
-                    "filename": filename,
-                    "file_size": file_size,
-                    "status": "processing",
-                }
-            )
-
-            logger.info(
-                f"Queued for background indexing: "
-                f"{filename}"
-            )
-
-        except Exception as e:
-            if tmp_path:
-                Path(tmp_path).unlink(
-                    missing_ok=True
-                )
-
-            logger.exception(
-                f"Failed to queue "
-                f"{file.filename}: {e}"
-            )
-
-            errors.append(
-                {
-                    "filename": file.filename,
-                    "error": str(e),
-                }
-            )
+            result = await _accept_one(file, service, principal, budget)
+            budget -= result.file_size
+            queued.append(_accepted_payload(result))
+        except AppError as exc:
+            errors.append({"filename": file.filename, "error": exc.public_message, "code": exc.code})
+        except Exception:
+            logger.exception("Failed to queue %s", file.filename)
+            errors.append({"filename": file.filename, "error": "The file could not be processed.", "code": "internal_error"})
 
     return APIResponse(
         success=len(errors) == 0,
-        message=(
-            f"{len(queued)} document(s) queued "
-            f"for indexing. "
-            f"{len(errors)} failed."
-        ),
-        data={
-            "queued": queued,
-            "errors": errors,
-        },
+        message=f"{len(queued)} document(s) queued for indexing. {len(errors)} failed.",
+        data={"queued": queued, "errors": errors},
     )
 
 
 # ==========================================================================
-# List documents
+# Read
 # ==========================================================================
-
-@router.get(
-    "",
-    response_model=DocumentListResponse,
-)
+@router.get("", response_model=DocumentListResponse)
 async def list_documents(
-    limit: int = 100,
-    offset: int = 0,
-    doc_service: DocumentService = Depends(
-        get_doc_service
-    ),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    status_filter: Optional[str] = Query(None, alias="status", pattern=_STATUSES),
+    _: Principal = Depends(require_role("viewer")),
+    doc_service: DocumentService = Depends(get_doc_service),
 ):
-    """List uploaded documents."""
-
-    return await doc_service.list_documents(
-        limit=limit,
-        offset=offset,
-    )
+    """List documents (newest first)."""
+    return await doc_service.list_documents(limit=limit, offset=offset, status=status_filter)
 
 
-# ==========================================================================
-# Get document
-# ==========================================================================
+@router.get("/stats", response_model=DocumentStats)
+async def document_stats(
+    _: Principal = Depends(require_role("viewer")),
+    doc_service: DocumentService = Depends(get_doc_service),
+):
+    """Real aggregate counts for the dashboard (declared before ``/{document_id}``)."""
+    return await doc_service.stats()
 
-@router.get(
-    "/{document_id}",
-)
+
+@router.get("/{document_id}", response_model=DocumentInfo)
 async def get_document(
-    document_id: str,
-    doc_service: DocumentService = Depends(
-        get_doc_service
-    ),
+    document_id: str = DocumentId,
+    _: Principal = Depends(require_role("viewer")),
+    doc_service: DocumentService = Depends(get_doc_service),
 ):
-    """Get information about one document."""
-
-    document = await doc_service.get_document(
-        document_id
-    )
-
+    """One document, including its latest indexing job."""
+    document = await doc_service.get_document(document_id)
     if not document:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Document not found",
-        )
-
+        raise NotFoundError("Document not found")
     return document
 
 
 # ==========================================================================
-# Delete document
+# Mutations
 # ==========================================================================
+@router.post(
+    "/{document_id}/reindex",
+    response_model=APIResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(rate_limited("upload", "rate_limit_upload"))],
+)
+async def reindex_document(
+    document_id: str = DocumentId,
+    _: Principal = Depends(require_role("editor")),
+    doc_service: DocumentService = Depends(get_doc_service),
+):
+    """Retry indexing of a failed document."""
+    job_id = await doc_service.reindex(document_id)
+    if job_id is None:
+        raise NotFoundError("Document not found")
+    return APIResponse(success=True, message="Re-indexing queued.", data={"document_id": document_id, "job_id": job_id})
+
 
 @router.delete(
     "/{document_id}",
     response_model=DocumentDeleteResponse,
+    dependencies=[Depends(rate_limited("delete", "rate_limit_delete"))],
 )
 async def delete_document(
-    document_id: str,
-    doc_service: DocumentService = Depends(
-        get_doc_service
-    ),
+    document_id: str = DocumentId,
+    _: Principal = Depends(require_role("admin")),
+    doc_service: DocumentService = Depends(get_doc_service),
 ):
-    """Delete document and associated indexes."""
+    """Delete a document and every derived index entry (admin only)."""
+    return await doc_service.delete_document(document_id)
 
-    return await doc_service.delete_document(
-        document_id
-    )
+
+__all__ = ["router", "DocumentValidationError"]

@@ -1,0 +1,18 @@
+# HTTP-only server (use behind a TLS-terminating load balancer / ingress, or for local use).
+server_tokens off;
+
+# Real client IP behind another proxy is handled by the backend (uvicorn --proxy-headers); here
+# we only forward $remote_addr / X-Forwarded-For (see locations.conf).
+
+gzip on;
+gzip_comp_level 5;
+gzip_min_length 512;
+gzip_vary on;
+gzip_types text/css application/javascript application/json image/svg+xml text/plain;
+
+server {
+    listen 8080;
+    server_name ${SERVER_NAME};
+
+    include /etc/nginx/conf.d/snippets/locations.conf;
+}

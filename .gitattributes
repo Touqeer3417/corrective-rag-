@@ -1,0 +1,15 @@
+# Normalise line endings: LF in the repository AND in working copies on every OS.
+# (Docker build contexts, nginx templates, lockfiles and the evaluation dataset are all byte-sensitive in
+# one way or another; CRLF checkouts on Windows caused spurious diffs and would break shell scripts.)
+* text=auto eol=lf
+
+# Binary files
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.pdf binary
+*.docx binary

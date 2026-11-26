@@ -1,9 +1,12 @@
 """LangGraph CRAG workflow builder and compiler."""
-from typing import Callable, Optional
+from typing import Callable
 
 from langgraph.graph import StateGraph, END
 
+from app.core.exceptions import BudgetExceededError
 from app.core.logging import get_logger
+from app.core.metrics import PIPELINE_ERRORS
+from app.core.singleton import singleton
 from app.rag.state import RAGState
 from app.rag.nodes import get_rag_nodes
 from app.rag.edges import route_after_retrieval, decide_after_grading
@@ -17,9 +20,12 @@ def with_error_handling(node_name: str):
         def wrapper(state: RAGState) -> RAGState:
             try:
                 return func(state)
+            except BudgetExceededError:
+                raise  # a spent budget must stop the whole request, not degrade silently
             except Exception as e:
-                logger.error(f"Node '{node_name}' failed: {e}")
-                state["error"] = f"{node_name}: {str(e)}"
+                logger.error("Node '%s' failed: %s", node_name, type(e).__name__, exc_info=True)
+                PIPELINE_ERRORS.labels(stage=node_name, error=type(e).__name__).inc()
+                state["error"] = f"{node_name}_error"
                 # Graceful degradation: return state as-is
                 return state
         return wrapper
@@ -180,9 +186,9 @@ class CRAGGraph:
             "error": None,
         }
 
-        logger.info(f"Invoking CRAG graph for: {question[:60]}...")
+        logger.info("Invoking CRAG graph")
         result = self.graph.invoke(initial_state)
-        logger.info(f"CRAG graph completed. Answer length: {len(result.get('answer', '') or '')}")
+        logger.info("CRAG graph completed", extra={"answer_chars": len(result.get("answer", "") or "")})
         return result
 
     def prepare(self, question: str, max_retries: int = 2) -> RAGState:
@@ -218,7 +224,7 @@ class CRAGGraph:
             "error": None,
         }
 
-        logger.info(f"Preparing CRAG context for: {question[:60]}...")
+        logger.info("Preparing CRAG context")
         result = self.prepare_graph.invoke(initial_state)
         doc_count = len(result.get("reranked_documents", []))
         score = result.get("retrieval_score", 0) or 0.0
@@ -226,11 +232,6 @@ class CRAGGraph:
         return result
 
 
-# Singleton
-_crag_graph: Optional[CRAGGraph] = None
-
+@singleton
 def get_crag_graph() -> CRAGGraph:
-    global _crag_graph
-    if _crag_graph is None:
-        _crag_graph = CRAGGraph()
-    return _crag_graph
+    return CRAGGraph()

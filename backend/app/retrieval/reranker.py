@@ -1,8 +1,9 @@
 """Cross-encoder reranker using local BGE reranker model — WITH FAST PATH."""
-from typing import List, Optional
+from typing import List
 
 from app.config import get_settings
 from app.core.logging import get_logger
+from app.core.singleton import singleton
 from app.schemas.document import DocumentChunk
 
 logger = get_logger("retrieval.reranker")
@@ -35,8 +36,8 @@ class Reranker:
             from sentence_transformers import CrossEncoder
         except ImportError as exc:
             raise ImportError(
-                "sentence-transformers is required when "
-                "RERANKER_ENABLED=true"
+                "sentence-transformers is required when RERANKER_ENABLED=true. "
+                "Install requirements/ml.lock or set RERANKER_ENABLED=false."
             ) from exc
 
         logger.info(
@@ -124,13 +125,6 @@ class Reranker:
         return ranked[:top_k]
 
 
-_reranker: Optional[Reranker] = None
-
-
+@singleton
 def get_reranker() -> Reranker:
-    global _reranker
-
-    if _reranker is None:
-        _reranker = Reranker()
-
-    return _reranker
+    return Reranker()

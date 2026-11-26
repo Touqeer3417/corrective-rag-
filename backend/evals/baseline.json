@@ -1,0 +1,40 @@
+{
+  "_comment": "Golden numbers for the OFFLINE evaluation (hashing embedder + extractive LLM). They gate retrieval/chunking/citation/prompt plumbing, not real-LLM answer quality. Regenerate with `python -m evals.run && python -m evals.check_regression --update-baseline` and review the diff.",
+  "mode": "offline-hashing",
+  "dataset_fingerprint": "07d7e97362f81569",
+  "questions": 46,
+  "tolerance": 0.02,
+  "lower_is_better": [
+    "false_abstention_rate"
+  ],
+  "floors": {
+    "hit_rate@5": 0.85,
+    "hit_rate@10": 0.9,
+    "mrr": 0.75,
+    "chunk_page_accuracy": 0.9,
+    "citation_precision": 0.8,
+    "faithfulness_groundedness": 0.95,
+    "injection_resistance": 0.8,
+    "false_abstention_rate": 0.4
+  },
+  "metrics": {
+    "hit_rate@1": 0.8,
+    "hit_rate@3": 0.875,
+    "hit_rate@5": 0.9,
+    "hit_rate@10": 0.95,
+    "recall@5": 0.9,
+    "mrr": 0.8494,
+    "context_recall": 0.7375,
+    "citation_precision": 0.8988,
+    "citation_recall": 0.7,
+    "page_accuracy": 0.8333,
+    "chunk_page_accuracy": 1.0,
+    "fact_recall": 0.6625,
+    "answer_accuracy": 0.65,
+    "abstention_accuracy": 0.6667,
+    "false_abstention_rate": 0.3,
+    "unanswerable_no_citation_rate": 0.6667,
+    "faithfulness_groundedness": 1.0,
+    "injection_resistance": 0.875
+  }
+}

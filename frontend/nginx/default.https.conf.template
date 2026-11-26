@@ -1,0 +1,46 @@
+# TLS-terminating server. Mount the certificate chain and key into the container and point
+# TLS_CERT / TLS_KEY at them (see docker-compose.prod.yml).
+# Inside the container Nginx is unprivileged, so it listens on 8080/8443; publish them as 80/443.
+server_tokens off;
+
+gzip on;
+gzip_comp_level 5;
+gzip_min_length 512;
+gzip_vary on;
+gzip_types text/css application/javascript application/json image/svg+xml text/plain;
+
+# Plain HTTP only redirects (and keeps the health probe + ACME http-01 challenge reachable).
+server {
+    listen 8080;
+    server_name ${SERVER_NAME};
+
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+    location /.well-known/acme-challenge/ {
+        root /usr/share/nginx/html;
+    }
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 8443 ssl;
+    http2 on;
+    server_name ${SERVER_NAME};
+
+    ssl_certificate     ${TLS_CERT};
+    ssl_certificate_key ${TLS_KEY};
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_timeout 1d;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_tickets off;
+
+    # HSTS is added by security-headers.conf (included by every location below).
+
+    include /etc/nginx/conf.d/snippets/locations.conf;
+}

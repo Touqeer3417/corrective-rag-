@@ -1,80 +1,161 @@
-version: "3.8"
+# Development / evaluation stack. For production use docker-compose.prod.yml.
+#   cp .env.example .env   # fill in the required values
+#   docker compose up --build
+#
+# Only these ports are published, and only on 127.0.0.1:
+#   web  http://localhost:${WEB_PORT:-5173}   (Nginx: optimized SPA build + /api proxy)
+#   api  http://localhost:${API_PORT:-8000}   (Swagger UI at /docs in development)
+# PostgreSQL, Redis, Qdrant and MinIO stay on the private compose network.
+name: crag
+
+x-backend: &backend
+  build:
+    context: ./backend
+    args:
+      INSTALL_ML: ${INSTALL_ML:-false}
+      TORCH_INDEX_URL: ${TORCH_INDEX_URL:-}
+  restart: unless-stopped
+  environment: &backend-env
+    APP_ENV: development
+    SECRET_KEY: ${SECRET_KEY:?set SECRET_KEY in .env (>= 32 random chars)}
+    BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-admin}
+    BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:?set BOOTSTRAP_ADMIN_PASSWORD in .env}
+    CORS_ORIGINS: http://localhost:${WEB_PORT:-5173}
+    DATABASE_URL: postgresql://crag:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/crag
+    REDIS_URL: redis://redis:6379/0
+    JOB_QUEUE_BACKEND: rq
+    QDRANT_URL: http://qdrant:6333
+    STORAGE_BACKEND: s3
+    S3_ENDPOINT_URL: http://minio:9000
+    S3_BUCKET: crag
+    S3_ACCESS_KEY_ID: crag
+    S3_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    S3_ADDRESSING_STYLE: path
+    LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+    OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    GROQ_API_KEY: ${GROQ_API_KEY:-}
+    EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-openai}
+    RERANKER_ENABLED: ${RERANKER_ENABLED:-false}
+    FORWARDED_ALLOW_IPS: "*"   # dev only: the container is not reachable except through compose/localhost
+  depends_on: &backend-deps
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+    qdrant: { condition: service_healthy }
+    minio-init: { condition: service_completed_successfully }
+    migrate: { condition: service_completed_successfully }
+  networks: [private]
 
 services:
+  postgres:
+    image: postgres:16.4-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: crag
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: crag
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U crag -d crag"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [private]
+
   redis:
-    image: redis:7-alpine
-    container_name: crag-redis
-    ports:
-      - "6379:6379"
-    volumes:
-      - redis_data:/data
-    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    # AOF persistence: queued jobs survive a Redis restart. `noeviction` because Redis also holds the
+    # job queue and rate-limit counters, which must never be evicted like cache entries.
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    volumes: [redisdata:/data]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
+      interval: 5s
       timeout: 3s
-      retries: 5
+      retries: 10
+    networks: [private]
 
   qdrant:
-    image: qdrant/qdrant:latest
-    container_name: crag-qdrant
-    ports:
-      - "6333:6333"
-      - "6334:6334"
-    volumes:
-      - ./data/qdrant:/qdrant/storage
-    environment:
-      - QDRANT__SERVICE__API_KEY=${QDRANT_API_KEY:-}
+    image: qdrant/qdrant:v1.12.4
+    restart: unless-stopped
+    volumes: [qdrantdata:/qdrant/storage]
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:6333/healthz"]
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333'"]
       interval: 10s
       timeout: 5s
-      retries: 5
+      retries: 10
+    ports: ["127.0.0.1:6333:6333"]   # dashboard for local debugging; remove if not needed
+    networks: [private]
+
+  minio:
+    image: minio/minio:RELEASE.2024-10-13T13-34-11Z
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: crag
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    volumes: [miniodata:/data]
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    ports: ["127.0.0.1:9001:9001"]   # MinIO console for local debugging; remove if not needed
+    networks: [private]
+
+  minio-init:
+    image: minio/mc:RELEASE.2024-10-08T09-37-26Z
+    depends_on:
+      minio: { condition: service_healthy }
+    environment:
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    entrypoint: ["/bin/sh", "-c", "mc alias set local http://minio:9000 crag \"$$MINIO_ROOT_PASSWORD\" && mc mb --ignore-existing local/crag"]
+    networks: [private]
+
+  migrate:
+    <<: *backend
+    restart: "no"
+    command: ["python", "-m", "app.cli", "db", "upgrade"]
+    depends_on:
+      postgres: { condition: service_healthy }
 
   backend:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    container_name: crag-backend
-    ports:
-      - "8000:8000"
-    volumes:
-      - ./data:/app/data
-      - ./backend:/app/backend
+    <<: *backend
     environment:
-      - QDRANT_HOST=qdrant
-      - QDRANT_PORT=6333
-      - DATABASE_URL=sqlite:///./data/sqlite/crag.db
-      - UPLOAD_DIR=./data/uploads
-      - BM25_INDEX_PATH=./data/bm25
-      - CORS_ORIGINS=http://localhost:5173
-      - REDIS_URL=redis://redis:6379/0
-      - CACHE_ENABLED=true
-    env_file:
-      - .env
-    depends_on:
-      qdrant:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
+      <<: *backend-env
+      ENABLE_API_DOCS: "true"
+    ports: ["127.0.0.1:${API_PORT:-8000}:8000"]
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/v1/ready', timeout=3).status == 200 else 1)"]
       interval: 15s
-      timeout: 10s
-      retries: 5
+      timeout: 5s
+      start_period: 120s
+      retries: 10
+
+  worker:
+    <<: *backend
+    command: ["python", "-m", "app.jobs.worker"]
+    environment:
+      <<: *backend-env
+      WORKER_METRICS_PORT: "9100"
 
   frontend:
     build:
       context: ./frontend
-      dockerfile: Dockerfile
-    container_name: crag-frontend
-    ports:
-      - "5173:5173"
+      args:
+        NGINX_CONF: http
+    restart: unless-stopped
     environment:
-      - VITE_API_URL=http://localhost:8000/api/v1
-    depends_on:
-      - backend
+      BACKEND_UPSTREAM: http://backend:8000
+    ports: ["127.0.0.1:${WEB_PORT:-5173}:8080"]
+    depends_on: [backend]
+    networks: [private]
+
+networks:
+  private: {}
 
 volumes:
-  qdrant_storage:
-  redis_data:
+  pgdata:
+  redisdata:
+  qdrantdata:
+  miniodata:

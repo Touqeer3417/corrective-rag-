@@ -1,15 +1,14 @@
 """Security utilities for file handling and input validation."""
-import mimetypes
 import os
-import re
+import unicodedata
 import uuid
+import zipfile
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Optional
 
 from app.config import get_settings
-from app.core.constants import MAGIC_BYTES, SUPPORTED_EXTENSIONS, SUPPORTED_MIME_TYPES
-from app.core.exceptions import DocumentValidationError
-
+from app.core.constants import SUPPORTED_MIME_TYPES
+from app.core.exceptions import DocumentValidationError, PayloadTooLargeError, UnsupportedMediaTypeError
 
 # Windows reserved names
 FORBIDDEN_NAMES = {
@@ -18,98 +17,122 @@ FORBIDDEN_NAMES = {
     "LPT6", "LPT7", "LPT8", "LPT9",
 }
 
+_DOCX_REQUIRED_MEMBERS = {"[Content_Types].xml", "word/document.xml"}
+_MAX_ZIP_ENTRIES = 10_000
+_MAX_COMPRESSION_RATIO = 200  # a legitimate DOCX is nowhere near this
+
 
 def sanitize_filename(filename: str) -> str:
-    """Sanitize a filename to prevent path traversal and injection attacks."""
-    # Remove path components
+    """Sanitise a client supplied filename (path traversal, control chars, reserved names)."""
+    filename = unicodedata.normalize("NFC", filename or "")
+    filename = filename.replace("\\", "/")
     filename = os.path.basename(filename)
-    # Remove forbidden characters: < > : " / \ | ? * and control chars
-    forbidden = '<>:"/\\|?*' + ''.join(chr(i) for i in range(32))
+    forbidden = '<>:"/\\|?*' + "".join(chr(i) for i in range(32)) + "\x7f"
     for char in forbidden:
         filename = filename.replace(char, "")
-    # Check forbidden names (Windows reserved)
-    name_without_ext = Path(filename).stem.upper()
-    if name_without_ext in FORBIDDEN_NAMES:
+    filename = filename.strip().lstrip(".")  # no hidden files / "..", no trailing spaces
+    if Path(filename).stem.upper() in FORBIDDEN_NAMES:
         filename = f"doc_{filename}"
-    # Limit length
-    if len(filename) > 255:
-        ext = Path(filename).suffix
-        filename = filename[:250] + ext
+    if len(filename) > 200:
+        ext = Path(filename).suffix[:16]
+        filename = filename[: 200 - len(ext)] + ext
     return filename or "unnamed_document"
 
 
 def generate_secure_filename(original_name: str) -> str:
-    """Generate a secure, unique filename while preserving the extension."""
-    safe_name = sanitize_filename(original_name)
-    ext = Path(safe_name).suffix.lower()
-    unique_id = str(uuid.uuid4())[:8]
-    return f"{unique_id}_{safe_name}"
+    """A unique, safe stored name that keeps the (sanitised) original for readability."""
+    return f"{uuid.uuid4().hex[:8]}_{sanitize_filename(original_name)}"
+
+
+def get_extension(filename: str) -> str:
+    return Path(filename).suffix.lower().lstrip(".")
 
 
 def validate_file_type(filename: str, content_type: Optional[str] = None) -> str:
-    """Validate file type by extension and optional content type.
+    """Validate by extension allow-list and (when declared) MIME consistency.
 
-    Returns the detected extension or raises DocumentValidationError.
+    Returns the extension, or raises ``UnsupportedMediaTypeError``.
     """
     settings = get_settings()
-    ext = Path(filename).suffix.lower().lstrip(".")
-
+    ext = get_extension(filename)
     if ext not in settings.allowed_extensions:
-        raise DocumentValidationError(
-            f"File extension '.{ext}' is not allowed. "
-            f"Supported: {', '.join(settings.allowed_extensions)}"
+        raise UnsupportedMediaTypeError(
+            f"File type '.{ext}' is not allowed. Supported: {', '.join(settings.allowed_extensions)}"
         )
-
     if content_type and content_type != "application/octet-stream":
-        detected_ext = SUPPORTED_MIME_TYPES.get(content_type)
-        if detected_ext and detected_ext != ext:
-            raise DocumentValidationError(
-                f"Content type mismatch: declared '{content_type}' but extension is '.{ext}'"
-            )
-
+        declared = SUPPORTED_MIME_TYPES.get(content_type.split(";")[0].strip().lower())
+        if declared and declared != ext:
+            raise UnsupportedMediaTypeError("The file content type does not match its extension")
     return ext
 
 
 def validate_file_size(file_size: int) -> None:
-    """Validate file size against configured limits."""
     settings = get_settings()
+    if file_size <= 0:
+        raise DocumentValidationError("The file is empty")
     if file_size > settings.max_file_size_bytes:
-        raise DocumentValidationError(
-            f"File size {file_size / 1024 / 1024:.1f}MB exceeds limit of {settings.max_file_size_mb}MB"
-        )
+        raise PayloadTooLargeError(f"File exceeds the maximum size of {settings.max_file_size_mb} MB")
+
+
+def _validate_docx(path: str) -> None:
+    settings = get_settings()
+    try:
+        with zipfile.ZipFile(path) as archive:
+            infos = archive.infolist()
+            if len(infos) > _MAX_ZIP_ENTRIES:
+                raise DocumentValidationError("The DOCX archive contains too many entries")
+            names = {i.filename for i in infos}
+            if not _DOCX_REQUIRED_MEMBERS <= names:
+                raise DocumentValidationError("File does not appear to be a valid DOCX document")
+            total = sum(i.file_size for i in infos)
+            if total > settings.max_docx_uncompressed_mb * 1024 * 1024:
+                raise DocumentValidationError("The DOCX expands to an unreasonable size")
+            packed = sum(i.compress_size for i in infos) or 1
+            if total / packed > _MAX_COMPRESSION_RATIO:
+                raise DocumentValidationError("The DOCX archive has a suspicious compression ratio")
+            if any(i.filename.startswith(("/", "..")) or ".." in i.filename.split("/") for i in infos):
+                raise DocumentValidationError("The DOCX archive contains unsafe paths")
+    except zipfile.BadZipFile as exc:
+        raise DocumentValidationError("File does not appear to be a valid DOCX document") from exc
 
 
 def validate_magic_bytes(file_path: str, expected_ext: str) -> None:
-    """Validate file magic bytes match the expected extension."""
+    """Verify that the *content* matches the extension (never trust the name alone)."""
     try:
         with open(file_path, "rb") as f:
-            header = f.read(8)
-    except Exception as e:
-        raise DocumentValidationError(f"Cannot read file for magic byte validation: {e}")
+            head = f.read(8192)
+    except OSError as exc:
+        raise DocumentValidationError("The uploaded file could not be read") from exc
 
-    # PDF check
     if expected_ext == "pdf":
-        if not header.startswith(b"%PDF"):
-            raise DocumentValidationError("File does not appear to be a valid PDF (magic bytes mismatch)")
-
-    # DOCX check (ZIP archive)
-    if expected_ext == "docx":
-        if not header.startswith(b"PK\x03\x04"):
-            raise DocumentValidationError("File does not appear to be a valid DOCX (magic bytes mismatch)")
+        if b"%PDF-" not in head[:1024]:
+            raise DocumentValidationError("File does not appear to be a valid PDF")
+    elif expected_ext == "docx":
+        if not head.startswith(b"PK\x03\x04"):
+            raise DocumentValidationError("File does not appear to be a valid DOCX document")
+        _validate_docx(file_path)
+    elif expected_ext in ("txt", "md"):
+        if b"\x00" in head:
+            raise DocumentValidationError("The file looks binary, not text")
+        decoded = head.decode("utf-8", errors="replace")
+        if decoded and decoded.count("�") / len(decoded) > 0.05:
+            raise DocumentValidationError("The file is not valid UTF-8 text")
 
 
 def validate_upload(filename: str, file_size: int, content_type: Optional[str] = None) -> str:
-    """Full validation pipeline for uploaded files."""
+    """Name/size/type validation that needs no file content."""
     validate_file_size(file_size)
-    ext = validate_file_type(filename, content_type)
-    return ext
+    return validate_file_type(filename, content_type)
 
 
 def get_safe_path(upload_dir: str, secure_filename: str) -> Path:
-    """Get a safe absolute path within the upload directory."""
+    """Resolve ``secure_filename`` inside ``upload_dir`` or raise (path traversal guard).
+
+    Uses ``is_relative_to``: the original ``str.startswith`` check accepted
+    sibling directories that merely share a prefix (``uploads`` vs ``uploads_evil``).
+    """
     base = Path(upload_dir).resolve()
     target = (base / secure_filename).resolve()
-    # Ensure the resolved path is within the base directory
-    if not str(target).startswith(str(base)):
-        raise DocumentValidationError("Path traversal detected")
+    if not target.is_relative_to(base):
+        raise DocumentValidationError("Invalid file path")
     return target

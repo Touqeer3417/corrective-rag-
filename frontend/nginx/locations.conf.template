@@ -1,0 +1,57 @@
+# Shared by the HTTP and HTTPS servers (rendered to /etc/nginx/conf.d/snippets/locations.conf).
+
+root /usr/share/nginx/html;
+index index.html;
+client_max_body_size ${CLIENT_MAX_BODY_SIZE};
+
+# Liveness probe for the container / load balancer.
+location = /healthz {
+    access_log off;
+    default_type text/plain;
+    return 200 "ok\n";
+}
+
+# Content-hashed build output: cache for a year, never revalidate.
+location /assets/ {
+    try_files $uri =404;
+    expires 1y;
+    add_header Cache-Control "public, max-age=31536000, immutable" always;
+    include /etc/nginx/security-headers.conf;
+}
+
+# The HTML shell must always be revalidated so a new deploy is picked up immediately.
+location = /index.html {
+    add_header Cache-Control "no-cache" always;
+    include /etc/nginx/security-headers.conf;
+}
+
+# API reverse proxy.
+location /api/ {
+    proxy_pass ${BACKEND_UPSTREAM};
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_set_header Connection "";
+
+    # Server-Sent Events (/chat/stream): never buffer or cache, allow long-lived responses.
+    proxy_buffering off;
+    proxy_cache off;
+    proxy_read_timeout 300s;
+    proxy_send_timeout 300s;
+
+    # Stream uploads straight to the backend instead of spooling them to Nginx's disk first.
+    proxy_request_buffering off;
+}
+
+# Operational endpoints are never exposed through the public proxy.
+location = /metrics { return 404; }
+location ~ /\. { deny all; }
+
+# Single-page-app fallback.
+location / {
+    try_files $uri /index.html;
+    add_header Cache-Control "no-cache" always;
+    include /etc/nginx/security-headers.conf;
+}

@@ -1,6 +1,6 @@
 """Document chunking strategy with metadata preservation."""
-import uuid
-from typing import List, Optional
+import re
+from typing import List, Optional, Tuple
 
 from app.config import get_settings
 from app.core.logging import get_logger
@@ -100,6 +100,7 @@ class RecursiveChunker:
         document_name: str,
         file_type: str,
         page_metadata: Optional[List[dict]] = None,
+        page_spans: Optional[List[Tuple[int, int, int]]] = None,
     ) -> List[DocumentChunk]:
         """Chunk a document while preserving page/section metadata.
 
@@ -109,13 +110,23 @@ class RecursiveChunker:
             document_name: Original filename
             file_type: File extension
             page_metadata: Optional list of page/element metadata from loaders
+            page_spans: Optional ``(start, end, page)`` character spans of each page inside
+                ``text`` (PDFs).  When given, a chunk's page is the page covering most of it.
+                Without spans the legacy proportional estimate is used (inexact).
         """
         chunks = self._recursive_split(text)
 
         doc_chunks = []
+        cursor = 0
         for i, chunk_text in enumerate(chunks):
             # Determine page number and section from metadata
-            page_number = self._infer_page_number(chunk_text, page_metadata, i, len(chunks))
+            pages_covered: Optional[List[int]] = None
+            span = self._locate(text, chunk_text, cursor) if page_spans else None
+            if span is not None:
+                cursor = span[0] + 1
+                page_number, pages_covered = self._page_from_spans(span[0], span[1], page_spans)
+            else:
+                page_number = self._infer_page_number(chunk_text, page_metadata, i, len(chunks))
             section = self._infer_section(chunk_text, page_metadata, i)
 
             chunk = DocumentChunk(
@@ -130,12 +141,50 @@ class RecursiveChunker:
                     "chunk_index": i,
                     "total_chunks": len(chunks),
                     "char_count": len(chunk_text),
+                    **({"pages": pages_covered} if pages_covered and len(pages_covered) > 1 else {}),
                 },
             )
             doc_chunks.append(chunk)
 
         logger.info(f"Created {len(doc_chunks)} chunks for {document_name}")
         return doc_chunks
+
+    @staticmethod
+    def _locate(text: str, chunk_text: str, cursor: int) -> Optional[Tuple[int, int]]:
+        """``(start, end)`` of ``chunk_text`` inside ``text``, searching from ``cursor``.
+
+        Chunks are *not* always exact substrings: the splitter drops whitespace-only parts,
+        so merged chunks may have lost some newlines.  Head and tail are therefore matched
+        whitespace-insensitively.
+        """
+
+        def flexible(snippet: str) -> "re.Pattern[str]":
+            return re.compile(r"\s+".join(re.escape(word) for word in snippet.split()))
+
+        words = chunk_text.split()
+        if not words:
+            return None
+        head = " ".join(words)[:60]
+        tail = " ".join(words)[-60:]
+        start = flexible(head).search(text, cursor)
+        if start is None:
+            return None
+        end = flexible(tail).search(text, start.start())
+        return (start.start(), end.end() if end else start.start() + len(chunk_text))
+
+    @staticmethod
+    def _page_from_spans(start: int, end: int, spans: List[Tuple[int, int, int]]) -> Tuple[Optional[int], List[int]]:
+        """Dominant page of the character range ``[start, end)`` and every page it touches."""
+        best_page, best_overlap, touched = None, 0, []
+        for span_start, span_end, page in spans:
+            overlap = min(end, span_end) - max(start, span_start)
+            if overlap > 0:
+                touched.append(page)
+                if overlap > best_overlap:
+                    best_page, best_overlap = page, overlap
+        if best_page is None and spans:  # range fell into inter-page whitespace
+            best_page = min(spans, key=lambda s: abs(s[0] - start))[2]
+        return best_page, touched
 
     def _infer_page_number(
         self,
