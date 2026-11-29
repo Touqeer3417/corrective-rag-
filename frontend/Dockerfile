@@ -24,7 +24,7 @@ ENV VITE_API_URL=${VITE_API_URL}
 RUN npm run build
 
 # ---- 2. runtime -------------------------------------------------------------
-FROM nginxinc/nginx-unprivileged:1.27-alpine AS runtime
+FROM nginxinc/nginx-unprivileged:1.31-alpine AS runtime
 
 ARG NGINX_CONF=http
 COPY nginx/security-headers.conf /etc/nginx/security-headers.conf
