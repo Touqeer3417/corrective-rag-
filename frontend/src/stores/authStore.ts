@@ -34,6 +34,19 @@ interface AuthState {
 
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 
+/**
+ * Hosts that park an idle API (e.g. Render) can take a minute or more to answer the first request:
+ * it times out or gets a 502/503 while the server wakes up. Session restore retries those transient
+ * failures (keeping the splash up) instead of treating them as "signed out" and showing the login form.
+ * With the request timeout of 30 s this waits roughly two minutes in the worst case.
+ */
+export const RESTORE_ATTEMPTS = 4;
+export const RESTORE_RETRY_DELAY_MS = 2_000;
+
+function isTransient(error: ApiError): boolean {
+  return error.kind === 'network' || error.kind === 'timeout' || (error.status !== null && error.status >= 500);
+}
+
 function readStored(): StoredSession | null {
   try {
     const raw = sessionStorage.getItem(STORAGE_KEY);
@@ -86,13 +99,21 @@ export const useAuthStore = create<AuthState>((set, get) => {
     restore: async () => {
       const stored = readStored();
       if (stored) set({ token: stored.token, expiresAt: stored.expiresAt });
-      try {
-        const user = await meRequest();
-        set({ status: 'authenticated', user, token: stored?.token ?? null, expiresAt: stored?.expiresAt ?? null });
-        if (stored) scheduleRefresh(stored.expiresAt - Date.now());
-      } catch {
-        writeStored(null);
-        set({ status: 'anonymous', user: null, token: null, expiresAt: null });
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          const user = await meRequest();
+          set({ status: 'authenticated', user, token: stored?.token ?? null, expiresAt: stored?.expiresAt ?? null });
+          if (stored) scheduleRefresh(stored.expiresAt - Date.now());
+          return;
+        } catch (error) {
+          if (attempt < RESTORE_ATTEMPTS && isTransient(toApiError(error))) {
+            await new Promise((resolve) => setTimeout(resolve, RESTORE_RETRY_DELAY_MS));
+            continue;
+          }
+          writeStored(null);
+          set({ status: 'anonymous', user: null, token: null, expiresAt: null });
+          return;
+        }
       }
     },
 

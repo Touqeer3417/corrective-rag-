@@ -73,6 +73,22 @@ def test_local_storage_needs_explicit_opt_in(monkeypatch, env):
     assert s.storage_backend == "local"
 
 
+def test_login_free_production_needs_explicit_opt_in(monkeypatch, env):
+    s = make(monkeypatch, AUTH_ENABLED="false", ALLOW_ANONYMOUS_IN_PRODUCTION="true")
+    assert s.is_production and not s.auth_enabled
+    assert s.production_problems() == []
+
+
+def test_metrics_stay_closed_on_a_login_free_production_instance(monkeypatch, env):
+    from app.api.v1 import health
+    from app.core.exceptions import UnauthorizedError
+
+    s = make(monkeypatch, AUTH_ENABLED="false", ALLOW_ANONYMOUS_IN_PRODUCTION="true")
+    monkeypatch.setattr(health, "get_settings", lambda: s)
+    with pytest.raises(UnauthorizedError):
+        health._metrics_access(None)
+
+
 def test_docs_enabled_outside_production(monkeypatch, env):
     monkeypatch.setenv("APP_ENV", "development")
     assert Settings(_env_file=None).docs_enabled is True

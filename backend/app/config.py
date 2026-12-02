@@ -104,6 +104,9 @@ class Settings(BaseSettings):
 
     # ------------------------------------------------- Auth / sessions (JWT)
     auth_enabled: bool = Field(default=True, alias="AUTH_ENABLED")
+    # Production refuses AUTH_ENABLED=false unless this is also set: a deliberate choice to run a public,
+    # login-free instance where every visitor acts as an admin (upload, delete, chat).
+    allow_anonymous_in_production: bool = Field(default=False, alias="ALLOW_ANONYMOUS_IN_PRODUCTION")
     jwt_algorithm: str = Field(default="HS256", alias="JWT_ALGORITHM")
     access_token_ttl_minutes: int = Field(default=60, alias="ACCESS_TOKEN_TTL_MINUTES", ge=1)
     session_max_hours: int = Field(default=12, alias="SESSION_MAX_HOURS", ge=1)
@@ -411,8 +414,11 @@ class Settings(BaseSettings):
             )
         if self.debug:
             problems.append("DEBUG must be false.")
-        if not self.auth_enabled:
-            problems.append("AUTH_ENABLED must be true.")
+        if not self.auth_enabled and not self.allow_anonymous_in_production:
+            problems.append(
+                "AUTH_ENABLED must be true (or also set ALLOW_ANONYMOUS_IN_PRODUCTION=true to deliberately "
+                "run a public instance without login, where every visitor can upload, delete and chat)."
+            )
         if self.bootstrap_admin_password and len(self.bootstrap_admin_password) < self.password_min_length:
             problems.append(
                 f"BOOTSTRAP_ADMIN_PASSWORD must be at least {self.password_min_length} characters."

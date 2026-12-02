@@ -123,7 +123,8 @@ prints every problem.
 |---|---|---|
 | `APP_ENV` | `development` | `development` \| `test` \| `production` |
 | `SECRET_KEY` | — | ≥ 32 random chars in production (signs login tokens) |
-| `AUTH_ENABLED` | `true` | may be `false` only outside production |
+| `AUTH_ENABLED` | `true` | `false` = no login screen; every visitor acts as an admin (upload, delete, chat). Refused in production unless `ALLOW_ANONYMOUS_IN_PRODUCTION=true` |
+| `ALLOW_ANONYMOUS_IN_PRODUCTION` | `false` | deliberate opt-in for a public, login-free production instance (`/metrics` then needs `METRICS_TOKEN`) |
 | `BOOTSTRAP_ADMIN_USERNAME/PASSWORD` | — | creates the first admin if missing; never overwrites |
 | `LLM_PROVIDER` | `openai` | `openai` \| `groq` \| `local` |
 | `EMBEDDING_PROVIDER` | `openai` | `openai` \| `local` \| `huggingface` (`hashing` = tests/eval only) |

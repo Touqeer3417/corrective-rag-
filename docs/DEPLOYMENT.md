@@ -80,6 +80,15 @@ docker compose -f docker-compose.prod.yml run --rm backend python -m app.cli use
 as a build variable (public; never a secret), add the Vercel origin to the backend's `CORS_ORIGINS`, and add the API
 origin to `connect-src` in `vercel.json`. Same-origin hosting (the Nginx image) is simpler and needs no CORS.
 
+### Public instance without login (optional)
+
+Set `AUTH_ENABLED=false` **and** `ALLOW_ANONYMOUS_IN_PRODUCTION=true` on the backend. The frontend then opens straight
+into the app with no login screen. Every visitor acts as an admin: anyone with the URL can upload, **delete** and chat,
+and spends your LLM budget. What still applies: per-IP rate limits (anonymous callers are keyed by client IP; behind a
+proxy set `FORWARDED_ALLOW_IPS` so that is the real visitor IP) and `USER_DAILY_TOKEN_LIMIT`, which all anonymous
+visitors share as one daily budget. `/metrics` stays closed (use `METRICS_TOKEN`). Without the opt-in the backend refuses
+to start with `AUTH_ENABLED=false` in production.
+
 ## 5. Upgrades and migrations
 
 * Schema changes are Alembic migrations in `backend/alembic/versions` — additive, idempotent and never destructive

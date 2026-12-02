@@ -77,8 +77,8 @@ def _metrics_access(credentials: Optional[HTTPAuthorizationCredentials] = Depend
     presented = credentials.credentials if credentials else ""
     if settings.metrics_token and presented and hmac.compare_digest(presented, settings.metrics_token):
         return
-    if not settings.auth_enabled and not settings.metrics_token:
-        return  # development convenience only
+    if not settings.auth_enabled and not settings.metrics_token and not settings.is_production:
+        return  # development convenience only; a public login-free production instance keeps /metrics closed
     if presented:
         principal = principal_from_token(presented)
         if not principal.has_role("admin"):
